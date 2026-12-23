@@ -84,6 +84,16 @@ async function readConfigLayer(filePath: string, warnings: string[], isProject =
 	return { entries, found: true };
 }
 
+/** A partial project entry could change the executable or arguments the user just reviewed. */
+export async function checkProjectServerId(cwd: string, id: string): Promise<string | undefined> {
+	const file = getProjectAcpConfigPath(cwd);
+	const warnings: string[] = [];
+	const project = await readConfigLayer(file, warnings, true);
+	if (project.entries.has(id)) return `Provider "${id}" already has settings in ${file}. Choose another ID.`;
+	if (warnings.length) return `Cannot verify project overrides. Check ${file} with /acp status before adding a provider.`;
+	return undefined;
+}
+
 export async function loadAcpConfig(options: { agentDir: string; cwd?: string }): Promise<LoadedAcpConfig> {
 	const warnings: string[] = [];
 	const sources: string[] = [];

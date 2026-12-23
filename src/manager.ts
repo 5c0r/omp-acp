@@ -11,10 +11,11 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI, ExtensionCommandContext, ProviderModelConfig } from "@oh-my-pi/pi-coding-agent";
 import { AcpSubprocessClient, redactSecrets } from "./acp/client";
+import { addUserAcpServer } from "./config/add";
 import { ensureDefaultAcpConfig } from "./config/defaults";
 import { expandLeadingTilde, resolveLaunchSpec } from "./config/interpolate";
-import { getProjectAcpConfigPath, getUserAcpConfigPath, loadAcpConfig } from "./config/load";
-import { resolveEffectiveTransportMode, usesMcpUrlPlaceholder } from "./config/schema";
+import { checkProjectServerId, getProjectAcpConfigPath, getUserAcpConfigPath, loadAcpConfig } from "./config/load";
+import { resolveEffectiveTransportMode, usesMcpUrlPlaceholder, validateServerId } from "./config/schema";
 import { AcpDiagnostics } from "./diagnostics";
 import { McpToolBridge } from "./mcp/bridge";
 import { buildProviderModels, discoverAcpModels } from "./provider/discovery";
@@ -27,6 +28,20 @@ import type { AcpDiscoveredServer, AcpServerConfig, AcpServerMetadata, HostBindi
 const AUTH_CREDENTIAL_EXPIRES = 4_102_444_800_000;
 const ENABLED_SENTINEL = "omp-acp:enabled";
 const URL_PATTERN = /https?:\/\/[^\s"'<>]+/g;
+const ACP_USAGE = "/acp [status | add [id] | reload | doctor [id]]";
+
+function parseCommandArgs(text: string): string[] | undefined {
+	const value = text.trim();
+	if (!value) return [];
+	if (!value.startsWith("[")) return /["']/.test(value) ? undefined : value.split(/\s+/);
+	try {
+		const args: unknown = JSON.parse(value);
+		if (Array.isArray(args) && args.every(arg => typeof arg === "string" && !arg.includes("\0"))) return args;
+	} catch {
+		// Avoid printing arguments, which may contain secrets.
+	}
+	return undefined;
+}
 
 function resolveCommandBinary(command: string): string | null {
 	const expanded = expandLeadingTilde(command);
@@ -85,7 +100,7 @@ export class AcpProviderManager {
 		await this.#applyLoadedConfig(loaded);
 
 		pi.registerCommand("acp", {
-			description: "Inspect, reload, or health-check configured ACP providers",
+			description: "Add, inspect, reload, or health-check ACP providers",
 			handler: async (args, ctx) => {
 				await this.handleCommand(args, ctx);
 			},
@@ -234,6 +249,11 @@ export class AcpProviderManager {
 		const tokens = args.trim().split(/\s+/).filter(Boolean);
 		const sub = (tokens[0] ?? "status").toLowerCase();
 
+		if (sub === "add" && tokens.length <= 2) {
+			await this.#addServer(tokens[1], ctx);
+			return;
+		}
+
 		if (sub === "status") {
 			const text = this.formatStatus(ctx.cwd);
 			const hasWarnings = this.#warnings.length > 0 ||
@@ -264,7 +284,89 @@ export class AcpProviderManager {
 			return;
 		}
 
-		ctx.ui.notify("Usage: /acp [status | reload | doctor [serverId]]", "info");
+		ctx.ui.notify(`Usage: ${ACP_USAGE}`, "info");
+	}
+
+	async #addServer(suppliedId: string | undefined, ctx: ExtensionCommandContext): Promise<void> {
+		const { ui, modelRegistry } = ctx;
+		const agentDir = this.#hostBindings.getAgentDir();
+		const file = getUserAcpConfigPath(agentDir);
+		if (!ctx.hasUI) {
+			ui.notify(`Adding a server requires interactive OMP. Edit ${file} and run /acp reload or /restart.`, "warning");
+			return;
+		}
+
+		const id = suppliedId ?? (await ui.input("ACP provider ID", "e.g. local-agent"))?.trim();
+		if (id === undefined) return;
+		const invalidId = validateServerId(id);
+		if (invalidId) {
+			ui.notify(`Invalid ACP provider ID: ${invalidId}`, "error");
+			return;
+		}
+		if (this.#configs.has(id) || modelRegistry.hasProvider(id)) {
+			ui.notify(`Provider "${id}" already exists. Choose another ID.`, "error");
+			return;
+		}
+		const command = (await ui.input("ACP executable (without arguments)", "Command on PATH or absolute path"))?.trim();
+		if (command === undefined) return;
+		if (!command || command.includes("\0")) {
+			ui.notify("Enter an executable name or path.", "error");
+			return;
+		}
+		const rawArgs = await ui.input("Arguments (Enter for none, no secrets)", 'acp --stdio or ["--name","two words"]');
+		if (rawArgs === undefined) return;
+		const args = parseCommandArgs(rawArgs);
+		if (!args) {
+			ui.notify('Use space-separated arguments or a JSON array of strings, e.g. ["--name","two words"].', "error");
+			return;
+		}
+
+		const load = "Save and load now";
+		const restart = "Save and prepare /restart";
+		const choice = await ui.select(
+			`Add ${id} to ${file}?\nExecutable and arguments: ${JSON.stringify([command, ...args])}`,
+			[load, restart, "Save only", "Cancel"],
+		);
+		if (!choice || choice === "Cancel") return;
+		const conflict = await checkProjectServerId(ctx.cwd, id);
+		if (conflict) {
+			ui.notify(conflict, "error");
+			return;
+		}
+		try {
+			await addUserAcpServer(agentDir, id, command, args);
+		} catch (error) {
+			ui.notify(`Could not add ${id} to ${file}: ${error instanceof Error ? error.message : "write failed"}`, "error");
+			return;
+		}
+
+		const saved = `Saved ${id} to ${file}.`;
+		if (choice !== load) {
+			if (choice === restart && !ui.getEditorText()) {
+				ui.setEditorText("/restart");
+				ui.notify(`${saved} Press Enter to run /restart, or clear it to stay here.`, "info");
+			} else {
+				ui.notify(`${saved} Run /acp reload or /restart to load it.`, "info");
+			}
+			return;
+		}
+
+		try {
+			// Register only the reviewed entry. A full reload could activate unrelated pending edits.
+			const config = { command, args, enabled: true };
+			this.#configs.set(id, config);
+			this.#configDigests.set(id, stableStringify(config));
+			this.#registerProvider(id, config);
+			await modelRegistry.refreshDiscoverableProviders([id], "online");
+			const count = modelRegistry.getProviderModels(id).length;
+			if (this.#metadata.get(id)?.lastDiscoveryError || !count) {
+				ui.notify(`${saved} No live catalog. Check /acp doctor ${id} and /login ${id}, then /acp reload or /restart.`, "warning");
+				return;
+			}
+			ui.notify(`${saved} Loaded ${count} model${count === 1 ? "" : "s"}. Choose one with /model.`, "info");
+		} catch {
+			ui.notify(`${saved} Live loading failed. Run /acp reload or /restart, then /acp doctor ${id}.`, "warning");
+		}
 	}
 
 	formatStatus(cwd = this.#cwd): string {
@@ -273,6 +375,7 @@ export class AcpProviderManager {
 			"ACP Providers (omp-acp)",
 			`  User config:    ${getUserAcpConfigPath(agentDir)}`,
 			`  Project config: ${getProjectAcpConfigPath(cwd)}`,
+			`  Commands:       ${ACP_USAGE}`,
 		];
 
 		if (this.#configs.size === 0) {
@@ -582,27 +685,30 @@ export class AcpProviderManager {
 		if (this.#pi) {
 			for (const [serverId, serverConfig] of this.#configs) {
 				if (serverConfig.enabled === false) continue;
-				const staticModels = serverConfig.models?.length
-					? buildProviderModels([], serverConfig, { supportsImagePrompt: false })
-					: [];
-
-				this.#pi.registerProvider(serverId, {
-					api: "acp",
-					baseUrl: `acp://${serverId}`,
-					apiKey: ENABLED_SENTINEL,
-					...(staticModels.length > 0 ? { models: staticModels } : {}),
-					streamSimple: (model, context, options) => this.streamSimple(model, context, options),
-					fetchDynamicModels: async () => this.fetchModels(serverId),
-					oauth: {
-						name: `${serverConfig.name ?? serverId} (ACP)`,
-						login: (callbacks) => this.login(serverId, callbacks),
-						refreshToken: async (credentials) => credentials,
-						getApiKey: () => ENABLED_SENTINEL,
-					},
-				});
-				this.#registeredIds.add(serverId);
+				this.#registerProvider(serverId, serverConfig);
 			}
 		}
+	}
+
+	#registerProvider(serverId: string, config: AcpServerConfig): void {
+		const staticModels = config.models?.length
+			? buildProviderModels([], config, { supportsImagePrompt: false })
+			: [];
+		this.#pi!.registerProvider(serverId, {
+			api: "acp",
+			baseUrl: `acp://${serverId}`,
+			apiKey: ENABLED_SENTINEL,
+			...(staticModels.length > 0 ? { models: staticModels } : {}),
+			streamSimple: (model, context, options) => this.streamSimple(model, context, options),
+			fetchDynamicModels: async () => this.fetchModels(serverId),
+			oauth: {
+				name: `${config.name ?? serverId} (ACP)`,
+				login: (callbacks) => this.login(serverId, callbacks),
+				refreshToken: async credentials => credentials,
+				getApiKey: () => ENABLED_SENTINEL,
+			},
+		});
+		this.#registeredIds.add(serverId);
 	}
 
 	#getEpoch(serverId: string): number {

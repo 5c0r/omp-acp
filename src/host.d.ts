@@ -4,6 +4,8 @@
  */
 
 declare namespace Bun {
+	function deepEquals(a: unknown, b: unknown): boolean;
+	function sleep(ms: number): Promise<void>;
 	namespace YAML {
 		function parse(input: string): unknown;
 		function stringify(value: unknown, replacer?: null, space?: number): string;
@@ -155,7 +157,13 @@ declare module "node:fs/promises" {
 		isFile(): boolean;
 		isDirectory(): boolean;
 		size: number;
+		mode: number;
 	}
+	export function open(path: string, flags: string, mode: number): Promise<{
+		writeFile(data: string): Promise<void>;
+		close(): Promise<void>;
+	}>;
+	export function readdir(path: string): Promise<string[]>;
 	export function readFile(path: string, encoding: "utf8"): Promise<string>;
 	export function readFile(path: string): Promise<Buffer>;
 	export function writeFile(
@@ -620,10 +628,17 @@ declare module "@oh-my-pi/pi-coding-agent" {
 	}
 
 	export interface ExtensionUIContext {
+		input(title: string, placeholder?: string): Promise<string | undefined>;
+		select(title: string, options: string[]): Promise<string | undefined>;
+		getEditorText(): string;
+		setEditorText(text: string): void;
 		notify(message: string, level?: "info" | "warning" | "error"): void;
 	}
 
 	export interface ModelRegistry {
+		hasProvider(providerId: string): boolean;
+		getProviderModels(provider: string): Model[];
+		refreshDiscoverableProviders(providerIds: Iterable<string>, strategy?: "online" | "offline" | "online-if-uncached"): Promise<void>;
 		refreshRuntimeProviders(strategy?: "online" | "offline" | "online-if-uncached"): Promise<void>;
 	}
 

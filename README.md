@@ -49,6 +49,7 @@ Start OMP and run `/acp doctor hermes`. If your setup requires interactive autho
 | In OMP | What it does |
 | --- | --- |
 | `/acp status` | Shows configuration paths, missing binaries, active and idle processes, and the last discovery error. |
+| `/acp add [id]` | Walks you through saving a new server in the active profile and asks when to load it. |
 | `/acp doctor` | Checks the bridge and probes model discovery for enabled servers. Add a server ID to check just one. It does not send a chat prompt. |
 | `/acp reload` | Rereads YAML, closes changed or disabled servers and refreshes the model catalog. |
 | `/login agy` | Runs the configured login flow. Replace `agy` with your server ID. |
@@ -56,6 +57,18 @@ Start OMP and run `/acp doctor hermes`. If your setup requires interactive autho
 If `/acp` is missing, check `omp plugin list` and restart OMP. If the command works but the model list is empty, check the executable and login first. Disable unused entries with `enabled: false` under the server ID. For the generated Antigravity TCP preset, `nc` must also be on `PATH`.
 
 ## Add another ACP server
+
+Run `/acp add` in interactive OMP. You can also supply the provider ID up front, for example `/acp add my-agent`. Enter the executable by itself, then its arguments. Use spaces for simple arguments (`acp --stdio`), a JSON array for arguments containing spaces (`["--label","two words"]`), or press Enter for none. This is not a shell. Don't paste credentials into either prompt.
+
+Review the command and destination before saving. The default destination is `~/.omp/agent/acp.yml`. The command does not edit project settings or replace an existing provider.
+
+- **Save and load now** starts discovery for the new provider. Choose a discovered model with `/model`. If discovery fails, the entry stays saved. Check `/acp doctor my-agent`.
+- **Save and prepare `/restart`** puts OMP's native command in the empty composer. Press Enter to submit it yourself. If there's already a draft, OMP leaves it alone.
+- **Save only** defers activation until `/acp reload` or the next restart. Cancel the review to leave the file unchanged.
+
+### Configure by hand
+
+Use YAML for advanced settings such as login arguments, environment variables and model overrides.
 
 The key under `servers` becomes the provider ID. Choose one that doesn't conflict with an existing OMP provider. Replace the example executable, arguments and model ID with values your server supports:
 

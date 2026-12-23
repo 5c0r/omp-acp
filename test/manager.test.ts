@@ -99,11 +99,18 @@ function createFakeContext(cwd: string) {
 		hasUI: true,
 		model: undefined,
 		ui: {
+			async input() { return undefined; },
+			async select() { return undefined; },
+			getEditorText() { return ""; },
+			setEditorText() { throw new Error("Unexpected editor change"); },
 			notify(message, level) {
 				notifications.push({ message, level });
 			},
 		},
 		modelRegistry: {
+			hasProvider() { return false; },
+			async refreshDiscoverableProviders() { throw new Error("Unexpected discovery"); },
+			getProviderModels() { return []; },
 			async refreshRuntimeProviders() {
 				refreshCalls++;
 			},
@@ -220,6 +227,131 @@ function createManager(): AcpProviderManager {
 		projectDir,
 	);
 }
+
+describe("/acp add", () => {
+	async function setup(inputs: string[], choice?: string) {
+		const manager = createManager();
+		const fake = createFakePi();
+		await manager.initialize(fake.pi, projectDir);
+		const { ctx, notifications } = createFakeContext(projectDir);
+		const refreshed: string[] = [];
+		let editor = "";
+		ctx.ui.input = async () => inputs.shift();
+		ctx.ui.select = async (_title, options) => options.find(option => option === choice);
+		ctx.ui.getEditorText = () => editor;
+		ctx.ui.setEditorText = value => { editor = value; };
+		const catalog = new Map<string, Model[]>();
+		ctx.modelRegistry.refreshDiscoverableProviders = async ids => {
+			for (const id of ids) {
+				refreshed.push(id);
+				const models = await fake.providers.get(id)!.fetchDynamicModels!(undefined);
+				catalog.set(id, models.map(m => makeModel(id, m.id)));
+			}
+		};
+		ctx.modelRegistry.getProviderModels = id => catalog.get(id) ?? [];
+		const config = path.join(agentDir, "acp.yml");
+		return {
+			ctx, manager, refreshed, notifications, providers: fake.providers, config,
+			read: () => fs.readFile(config, "utf8"),
+			run: (args = "add") => fake.commands.get("acp")!(args, ctx),
+		};
+	}
+
+	test("loads just the new provider and exposes its discovered models without restarting", async () => {
+		const s = await setup(["demo", process.execPath, JSON.stringify(["run", MOCK_SERVER_PATH])], "Save and load now");
+		try {
+			await s.run();
+			expect(s.providers.has("demo")).toBe(true);
+			expect(s.refreshed).toEqual(["demo"]);
+			expect(s.ctx.modelRegistry.getProviderModels("demo").map(m => m.id)).toContain("mock-fast");
+			expect(s.notifications.at(-1)?.message).toContain("/model");
+			expect(s.ctx.ui.getEditorText()).toBe("");
+		} finally {
+			await s.manager.closeAll();
+		}
+	});
+
+	test("prepares /restart for the user without invoking the new executable or submitting the command", async () => {
+		const s = await setup(["custom-acp", "acp --stdio"], "Save and prepare /restart");
+		await s.run("add custom");
+		expect(s.ctx.ui.getEditorText()).toBe("/restart");
+		expect(s.refreshed).toEqual([]);
+		expect(s.providers.has("custom")).toBe(false);
+		const next = createFakePi();
+		await createManager().initialize(next.pi, projectDir);
+		expect(next.providers.has("custom")).toBe(true);
+	});
+
+	test("save only defers activation until reload, preserving arguments with spaces", async () => {
+		const s = await setup(["/opt/My Agent/cli", '["--label","a b"]'], "Save only");
+		await s.run("add sample");
+		expect(s.providers.has("sample")).toBe(false);
+		expect(s.ctx.ui.getEditorText()).toBe("");
+		expect(s.notifications.at(-1)?.message).toContain("/restart");
+		const loaded = await s.manager.reload(projectDir);
+		expect(loaded.servers.get("sample")?.command).toBe("/opt/My Agent/cli");
+		expect(loaded.servers.get("sample")?.args).toEqual(["--label", "a b"]);
+	});
+
+	test("keeps the saved config and gives a recovery command if online discovery fails", async () => {
+		const s = await setup(["sample", "custom-acp", ""], "Save and load now");
+		s.ctx.modelRegistry.refreshDiscoverableProviders = async () => { throw new Error("offline"); };
+		await s.run();
+		expect((await s.manager.reload(projectDir)).servers.has("sample")).toBe(true);
+		expect(s.notifications.at(-1)?.level).toBe("warning");
+		expect(s.notifications.at(-1)?.message).toContain("/restart");
+	});
+
+	test("refuses a project override even if it is only a patch without a command", async () => {
+		const s = await setup(["sample", "custom-acp", ""], "Save and load now");
+		const original = await s.read();
+		await fs.mkdir(path.join(projectDir, ".omp"));
+		await fs.writeFile(path.join(projectDir, ".omp", "acp.yml"), "servers:\\n  sample:\\n    args: [--other]\\n");
+		await s.run();
+		expect(await s.read()).toBe(original);
+		expect(s.notifications.at(-1)?.message).toContain(".omp/acp.yml");
+		expect(s.refreshed).toEqual([]);
+	});
+
+	test("rejects reserved, registered and duplicate IDs, malformed arguments and non-interactive use", async () => {
+		const s = await setup(["custom-acp", "[123]"], "Save only");
+		const original = await s.read();
+		s.ctx.modelRegistry.hasProvider = id => id === "taken";
+		for (const id of ["openai", "taken", "agy", "sample"]) {
+			await s.run(`add ${id}`);
+			expect(s.notifications.at(-1)?.level).toBe("error");
+		}
+		s.ctx.hasUI = false;
+		await s.run();
+		expect(s.notifications.at(-1)?.message).toContain(s.config);
+		expect(await s.read()).toBe(original);
+	});
+
+	test("preparing a restart never overwrites an existing draft", async () => {
+		const s = await setup(["custom-acp", ""], "Save and prepare /restart");
+		s.ctx.ui.setEditorText("unfinished prompt");
+		await s.run("add sample");
+		expect(s.ctx.ui.getEditorText()).toBe("unfinished prompt");
+		expect(s.notifications.at(-1)?.message).toContain("/restart");
+	});
+
+	test("reports a missing binary instead of announcing that a fallback catalog loaded", async () => {
+		const s = await setup([path.join(tmpRoot, "no-executable"), ""], "Save and load now");
+		await s.run("add sample");
+		expect(s.notifications.at(-1)?.level).toBe("warning");
+		expect(s.notifications.at(-1)?.message).toContain("/acp doctor sample");
+		await s.manager.closeAll();
+	});
+
+	test("cancelling the review leaves config and registration unchanged", async () => {
+		const s = await setup(["sample", "custom-acp", "acp --stdio"]);
+		const original = await s.read();
+		await s.run();
+		expect(await s.read()).toBe(original);
+		expect(s.providers.has("sample")).toBe(false);
+		expect(s.refreshed).toEqual([]);
+	});
+});
 
 describe("AcpProviderManager lifecycle, /acp commands, and /login", () => {
 	test("seeds default acp.yml, routes streamSimple by model.provider, handles /acp status, doctor, reload, and shutdown", async () => {
