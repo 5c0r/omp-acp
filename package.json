@@ -1,0 +1,22 @@
+{
+  "name": "omp-acp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Use local Agent Client Protocol servers as model providers in oh-my-pi",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/5c0r/omp-acp.git"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "omp": {
+    "extensions": ["./src/index.ts"]
+  },
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  }
+}

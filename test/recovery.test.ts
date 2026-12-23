@@ -1,0 +1,663 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { AssistantMessage, AssistantMessageEventStream, Message, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import { createAcpStreamSimple } from "../src/provider/stream";
+import type { AcpSessionHost } from "../src/session/host";
+import { type AcpServerConfig, defaultCalculateCost, type HostBindings } from "../src/types";
+import { makeModel, TestEventStream } from "./stream-helpers";
+
+const RECOVERY_SERVER_PATH = fileURLToPath(new URL("./fixtures/recovery-server.mjs", import.meta.url));
+
+interface RpcEntry {
+	pid: number;
+	method: string;
+	id?: number;
+	params?: Record<string, unknown>;
+}
+
+interface RecoverySetup {
+	overridePath: string;
+	rpcLogPath: string;
+	stateMap: Map<string, ProviderSessionState>;
+	hosts: AcpSessionHost[];
+	send: (sessionId: string, messages: Message[], systemPrompt?: string[]) => Promise<AssistantMessage>;
+}
+
+let tmpRoot = "";
+const hostsToDispose: AcpSessionHost[] = [];
+
+beforeEach(async () => {
+	tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-acp-recovery-test-"));
+});
+
+afterEach(async () => {
+	for (const host of hostsToDispose.splice(0, hostsToDispose.length)) {
+		await host.dispose();
+	}
+	if (tmpRoot) {
+		await fs.rm(tmpRoot, { recursive: true, force: true });
+	}
+});
+
+function makeBindings(): HostBindings {
+	return {
+		getAgentDir: () => path.join(tmpRoot, "agent"),
+		createStream: () => new TestEventStream(),
+		calculateCost: defaultCalculateCost,
+	};
+}
+
+async function collectStream(stream: AssistantMessageEventStream): Promise<AssistantMessage> {
+	for await (const _event of stream) {
+		// Drain until terminal event.
+	}
+	return stream.result();
+}
+
+function textOf(message: AssistantMessage): string {
+	return message.content.map((part) => (part.type === "text" ? part.text : "")).join("");
+}
+
+function promptText(entry: RpcEntry | undefined): string {
+	const blocks = entry?.params?.prompt;
+	if (!Array.isArray(blocks)) return "";
+	return blocks
+		.map((block) => {
+			if (
+				block &&
+				typeof block === "object" &&
+				"type" in block &&
+				block.type === "text" &&
+				"text" in block &&
+				typeof block.text === "string"
+			) {
+				return block.text;
+			}
+			return "";
+		})
+		.join("\n");
+}
+
+async function readRpcLog(logPath: string): Promise<RpcEntry[]> {
+	let raw = "";
+	try {
+		raw = await fs.readFile(logPath, "utf8");
+	} catch (error) {
+		if (error instanceof Error && "code" in error && error.code === "ENOENT") return [];
+		throw error;
+	}
+	return raw
+		.split("\n")
+		.filter((line) => line.trim().length > 0)
+		.map((line) => JSON.parse(line) as RpcEntry);
+}
+
+async function writeOverride(overridePath: string, override: Record<string, unknown>): Promise<void> {
+	await fs.writeFile(overridePath, JSON.stringify(override), "utf8");
+}
+
+function makeSetup(
+	name: string,
+	scenario: Record<string, unknown>,
+	configOverride: Partial<AcpServerConfig> = {},
+): RecoverySetup {
+	const rpcLogPath = path.join(tmpRoot, `${name}.rpc.jsonl`);
+	const overridePath = path.join(tmpRoot, `${name}.override.json`);
+	const config: AcpServerConfig = {
+		command: process.execPath,
+		args: ["run", RECOVERY_SERVER_PATH],
+		startupTimeoutMs: 5_000,
+		...configOverride,
+		env: {
+			BUN_BE_BUN: "1",
+			RECOVERY_SCENARIO: JSON.stringify({ ...scenario, rpcLogPath, overridePath }),
+			...configOverride.env,
+		},
+	};
+	const stateMap = new Map<string, ProviderSessionState>();
+	const hosts: AcpSessionHost[] = [];
+	const model = makeModel(name, "mock-pro");
+	const streamSimple = createAcpStreamSimple({
+		serverId: name,
+		config,
+		hostBindings: makeBindings(),
+		onHostCreated: (host) => {
+			hosts.push(host);
+			hostsToDispose.push(host);
+		},
+	});
+
+	return {
+		overridePath,
+		rpcLogPath,
+		stateMap,
+		hosts,
+		send: (sessionId: string, messages: Message[], systemPrompt: string[] = []) =>
+			collectStream(
+				streamSimple(
+					model,
+					{ systemPrompt, messages },
+					{ sessionId, cwd: tmpRoot, providerSessionState: stateMap },
+				),
+			),
+	};
+}
+
+describe("ACP session recovery regressions", () => {
+	test("prefers session/resume after idle closeActiveProcess without replaying history or seeding", async () => {
+		const setup = makeSetup("resume-idle", {
+			agentCapabilities: { loadSession: true, sessionCapabilities: { close: {}, resume: {} } },
+			promptScripts: [{ messageId: "m-1", text: "ANS_1" }],
+		});
+
+		const u1: Message = { role: "user", content: "TURN_1", timestamp: 1 };
+		const t1 = await setup.send("s-resume", [u1]);
+		expect(t1.stopReason).toBe("stop");
+		expect(textOf(t1)).toBe("ANS_1");
+		expect(setup.hosts[0]!.ledger?.acpSessionId).toBe("s-1");
+
+		const firstLog = await readRpcLog(setup.rpcLogPath);
+		const firstPid = firstLog[0]!.pid;
+
+		await setup.hosts[0]!.closeActiveProcess();
+		expect(setup.hosts[0]!.hasLiveProcess).toBe(false);
+
+		await writeOverride(setup.overridePath, {
+			nextSessionId: "s-fresh-unused",
+			promptScript: { messageId: "m-2", text: "ANS_2" },
+		});
+
+		const u2: Message = { role: "user", content: "TURN_2", timestamp: 2 };
+		const t2 = await setup.send("s-resume", [u1, t1, u2]);
+		expect(t2.stopReason).toBe("stop");
+		expect(textOf(t2)).toBe("ANS_2");
+
+		const log = await readRpcLog(setup.rpcLogPath);
+		const secondProc = log.filter((entry) => entry.pid !== firstPid);
+		expect(secondProc.map((entry) => entry.method)).toEqual(["initialize", "session/resume", "session/prompt"]);
+		expect(secondProc[1]!.params?.sessionId).toBe("s-1");
+		expect(secondProc[2]!.params?.sessionId).toBe("s-1");
+
+		const prompts = log.filter((entry) => entry.method === "session/prompt");
+		expect(prompts).toHaveLength(2);
+		expect(promptText(prompts[0])).toContain("TURN_1");
+		expect(promptText(prompts[0])).not.toContain("<conversation_history>");
+		expect(promptText(prompts[1])).toContain("TURN_2");
+		expect(promptText(prompts[1])).not.toContain("<conversation_history>");
+		expect(promptText(prompts[1])).not.toContain("<system_instructions>");
+		expect(promptText(prompts[1])).not.toContain("TURN_1");
+	});
+
+	test("falls back from explicitly rejected session/resume to session/load", async () => {
+		const setup = makeSetup("resume-to-load", {
+			agentCapabilities: { loadSession: true, sessionCapabilities: { close: {}, resume: {} } },
+			promptScripts: [{ text: "ANS_1" }],
+		});
+
+		const u1: Message = { role: "user", content: "TURN_1", timestamp: 1 };
+		const t1 = await setup.send("s-load-fb", [u1]);
+		expect(t1.stopReason).toBe("stop");
+
+		const firstPid = (await readRpcLog(setup.rpcLogPath))[0]!.pid;
+		await setup.hosts[0]!.closeActiveProcess();
+
+		await writeOverride(setup.overridePath, {
+			resumeError: { code: -32601, message: "session/resume unsupported" },
+			nextSessionId: "s-fresh-unused",
+			promptScript: { text: "LOADED_ANS" },
+		});
+
+		const u2: Message = { role: "user", content: "TURN_2", timestamp: 2 };
+		const t2 = await setup.send("s-load-fb", [u1, t1, u2]);
+		expect(t2.stopReason).toBe("stop");
+		expect(textOf(t2)).toBe("LOADED_ANS");
+
+		const log = await readRpcLog(setup.rpcLogPath);
+		const secondProc = log.filter((entry) => entry.pid !== firstPid);
+		expect(secondProc.map((entry) => entry.method)).toEqual([
+			"initialize",
+			"session/resume",
+			"session/load",
+			"session/prompt",
+		]);
+		expect(secondProc[1]!.params?.sessionId).toBe("s-1");
+		expect(secondProc[2]!.params?.sessionId).toBe("s-1");
+		expect(secondProc[3]!.params?.sessionId).toBe("s-1");
+		expect(promptText(secondProc[3])).toContain("TURN_2");
+		expect(promptText(secondProc[3])).not.toContain("<conversation_history>");
+		expect(log.filter((entry) => entry.method === "session/prompt")).toHaveLength(2);
+	});
+
+	test("uses fresh session replay when neither resume nor load is advertised", async () => {
+		const setup = makeSetup("unsupported-fresh", {
+			agentCapabilities: { loadSession: false, sessionCapabilities: { close: {} } },
+			promptScripts: [{ text: "ANS_1" }],
+		});
+
+		const u1: Message = { role: "user", content: "TURN_1", timestamp: 1 };
+		const t1 = await setup.send("s-fresh", [u1]);
+		expect(t1.stopReason).toBe("stop");
+
+		const firstPid = (await readRpcLog(setup.rpcLogPath))[0]!.pid;
+		await setup.hosts[0]!.closeActiveProcess();
+
+		await writeOverride(setup.overridePath, {
+			nextSessionId: "s-fresh-2",
+			promptScript: { text: "FRESH_ANS" },
+		});
+
+		const u2: Message = { role: "user", content: "TURN_2", timestamp: 2 };
+		const t2 = await setup.send("s-fresh", [u1, t1, u2]);
+		expect(t2.stopReason).toBe("stop");
+		expect(textOf(t2)).toBe("FRESH_ANS");
+
+		const log = await readRpcLog(setup.rpcLogPath);
+		const secondProc = log.filter((entry) => entry.pid !== firstPid);
+		expect(secondProc.map((entry) => entry.method)).toEqual(["initialize", "session/new", "session/prompt"]);
+		expect(secondProc[2]!.params?.sessionId).toBe("s-fresh-2");
+		const replay = promptText(secondProc[2]);
+		expect(replay).toContain("<conversation_history>");
+		expect(replay).toContain("TURN_1");
+		expect(replay).toContain("ANS_1");
+		expect(replay).toContain("TURN_2");
+		expect(log.filter((entry) => entry.method === "session/prompt")).toHaveLength(2);
+	});
+
+	test("stops without load, fresh session, or replay on uncertain resume error", async () => {
+		const setup = makeSetup("uncertain-resume", {
+			agentCapabilities: { loadSession: true, sessionCapabilities: { close: {}, resume: {} } },
+			promptScripts: [{ text: "ANS_1" }],
+		});
+
+		const u1: Message = { role: "user", content: "TURN_1", timestamp: 1 };
+		const t1 = await setup.send("s-uncertain", [u1]);
+		expect(t1.stopReason).toBe("stop");
+
+		const firstPid = (await readRpcLog(setup.rpcLogPath))[0]!.pid;
+		await setup.hosts[0]!.closeActiveProcess();
+
+		await writeOverride(setup.overridePath, {
+			resumeError: { code: -32603, message: "ambiguous resume transport failure" },
+			nextSessionId: "s-fresh-must-not-run",
+			promptScript: { text: "MUST_NOT_RUN" },
+		});
+
+		const u2: Message = { role: "user", content: "TURN_2", timestamp: 2 };
+		const t2 = await setup.send("s-uncertain", [u1, t1, u2]);
+		expect(t2.stopReason).toBe("error");
+
+		const log = await readRpcLog(setup.rpcLogPath);
+		const secondProc = log.filter((entry) => entry.pid !== firstPid);
+		expect(secondProc.map((entry) => entry.method)).toEqual(["initialize", "session/resume"]);
+		expect(log.filter((entry) => entry.method === "session/prompt")).toHaveLength(1);
+	});
+
+	test("completed compaction hides summary and refreshes system policy exactly once", async () => {
+		const setup = makeSetup("compaction-refresh", {
+			agentCapabilities: { loadSession: true, sessionCapabilities: { close: {}, resume: {} } },
+			promptScripts: [
+				{
+					messageId: "m-1",
+					text: "AFTER_COMPACT",
+					updates: [
+						{ sessionUpdate: "compaction_update", compactionId: "cmp-1", status: "in_progress" },
+						{
+							sessionUpdate: "compaction_summary_chunk",
+							compactionId: "cmp-1",
+							content: { type: "text", text: "HIDDEN_COMPACT_SUMMARY" },
+						},
+						{
+							sessionUpdate: "compaction_update",
+							compactionId: "cmp-1",
+							status: "completed",
+							summary: [{ type: "text", text: "HIDDEN_COMPACT_SUMMARY" }],
+						},
+					],
+				},
+				{ messageId: "m-2", text: "TURN_2_ANS" },
+				{ messageId: "m-3", text: "TURN_3_ANS" },
+			],
+		});
+
+		const policy = ["POLICY_MARKER_V1"];
+		const u1: Message = { role: "user", content: "TURN_1", timestamp: 1 };
+		const t1 = await setup.send("s-compact", [u1], policy);
+		expect(t1.stopReason).toBe("stop");
+		expect(textOf(t1)).toBe("AFTER_COMPACT");
+		expect(textOf(t1)).not.toContain("HIDDEN_COMPACT_SUMMARY");
+
+		const u2: Message = { role: "user", content: "TURN_2", timestamp: 2 };
+		const t2 = await setup.send("s-compact", [u1, t1, u2], policy);
+		expect(t2.stopReason).toBe("stop");
+		expect(textOf(t2)).toBe("TURN_2_ANS");
+
+		const u3: Message = { role: "user", content: "TURN_3", timestamp: 3 };
+		const t3 = await setup.send("s-compact", [u1, t1, u2, t2, u3], policy);
+		expect(t3.stopReason).toBe("stop");
+		expect(textOf(t3)).toBe("TURN_3_ANS");
+
+		const log = await readRpcLog(setup.rpcLogPath);
+		const init = log.find((entry) => entry.method === "initialize");
+		const rawCaps = init?.params?.clientCapabilities;
+		const rawSession = rawCaps && typeof rawCaps === "object" && "session" in rawCaps ? rawCaps.session : undefined;
+		const rawCompaction = rawSession && typeof rawSession === "object" && "compaction" in rawSession
+			? rawSession.compaction
+			: undefined;
+		expect(rawCompaction).toEqual({});
+
+		const prompts = log.filter((entry) => entry.method === "session/prompt");
+		expect(prompts).toHaveLength(3);
+		expect(promptText(prompts[0])).toContain("POLICY_MARKER_V1");
+		expect(promptText(prompts[1])).toContain("<system_instructions>");
+		expect(promptText(prompts[1])).toContain("POLICY_MARKER_V1");
+		expect(promptText(prompts[1])).toContain("TURN_2");
+		expect(promptText(prompts[2])).toContain("TURN_3");
+		expect(promptText(prompts[2])).not.toContain("<system_instructions>");
+		expect(promptText(prompts[2])).not.toContain("POLICY_MARKER_V1");
+	});
+
+	test("forks at first assistant messageId on edited 2nd user and sends revised suffix only", async () => {
+		const setup = makeSetup(
+			"fork-edit",
+			{
+				agentCapabilities: { loadSession: true, sessionCapabilities: { fork: {}, close: {}, resume: {} } },
+				forkSessionId: "s-fork-1",
+				promptScripts: [
+					{ messageId: "a-msg-1", text: "ANS_1" },
+					{ messageId: "a-msg-2", text: "ANS_2" },
+					{ messageId: "a-msg-2-revised", text: "ANS_2_REVISED" },
+				],
+			},
+			{ forkMeta: { target: "{messageId}" } },
+		);
+
+		const u1: Message = { role: "user", content: "USER_1", timestamp: 1 };
+		const t1 = await setup.send("s-fork", [u1]);
+		expect(t1.stopReason).toBe("stop");
+
+		const u2: Message = { role: "user", content: "USER_2_ORIG", timestamp: 2 };
+		const t2 = await setup.send("s-fork", [u1, t1, u2]);
+		expect(t2.stopReason).toBe("stop");
+
+		const u2Edited: Message = { role: "user", content: "USER_2_EDITED", timestamp: 3 };
+		const t3 = await setup.send("s-fork", [u1, t1, u2Edited]);
+		expect(t3.stopReason).toBe("stop");
+		expect(textOf(t3)).toBe("ANS_2_REVISED");
+
+		const log = await readRpcLog(setup.rpcLogPath);
+		const forkIndex = log.findIndex((entry) => entry.method === "session/fork");
+		expect(forkIndex).toBeGreaterThanOrEqual(0);
+		const forkEntry = log[forkIndex]!;
+		expect(forkEntry.params?.sessionId).toBe("s-1");
+		expect(forkEntry.params?._meta).toEqual({ target: "a-msg-1" });
+
+		const closeSourceIndex = log.findIndex(
+			(entry, idx) => idx > forkIndex && entry.method === "session/close" && entry.params?.sessionId === "s-1",
+		);
+		expect(closeSourceIndex).toBeGreaterThan(forkIndex);
+		expect(
+			log.slice(0, forkIndex).some((entry) =>
+				entry.method === "session/close" && entry.params?.sessionId === "s-1"
+			),
+		).toBe(false);
+
+		expect(log.filter((entry) => entry.method === "session/new")).toHaveLength(1);
+		const prompts = log.filter((entry) => entry.method === "session/prompt");
+		expect(prompts).toHaveLength(3);
+		expect(prompts[2]!.params?.sessionId).toBe("s-fork-1");
+		const suffixText = promptText(prompts[2]);
+		expect(suffixText).toContain("USER_2_EDITED");
+		expect(suffixText).not.toContain("USER_1");
+		expect(suffixText).not.toContain("ANS_1");
+		expect(suffixText).not.toContain("USER_2_ORIG");
+		expect(suffixText).not.toContain("<conversation_history>");
+		expect(suffixText).not.toContain("<system_instructions>");
+	});
+
+	test("falls back to fresh replay when session/fork is explicitly rejected", async () => {
+		const setup = makeSetup(
+			"fork-reject-fallback",
+			{
+				agentCapabilities: { loadSession: true, sessionCapabilities: { fork: {}, close: {}, resume: {} } },
+				promptScripts: [
+					{ messageId: "a-msg-1", text: "ANS_1" },
+					{ messageId: "a-msg-2", text: "ANS_2" },
+				],
+			},
+			{ forkMeta: { target: "{messageId}" } },
+		);
+
+		const u1: Message = { role: "user", content: "USER_1", timestamp: 1 };
+		const t1 = await setup.send("s-fork-fb", [u1]);
+		const u2: Message = { role: "user", content: "USER_2_ORIG", timestamp: 2 };
+		const t2 = await setup.send("s-fork-fb", [u1, t1, u2]);
+		expect(t2.stopReason).toBe("stop");
+
+		await writeOverride(setup.overridePath, {
+			forkError: { code: -32601, message: "fork unsupported" },
+			nextSessionId: "s-fresh-2",
+			promptScript: { text: "FALLBACK_ANS" },
+		});
+
+		const u2Edited: Message = { role: "user", content: "USER_2_EDITED", timestamp: 3 };
+		const t3 = await setup.send("s-fork-fb", [u1, t1, u2Edited]);
+		expect(t3.stopReason).toBe("stop");
+		expect(textOf(t3)).toBe("FALLBACK_ANS");
+
+		const log = await readRpcLog(setup.rpcLogPath);
+		const forks = log.filter((entry) => entry.method === "session/fork");
+		expect(forks).toHaveLength(1);
+		expect(forks[0]!.params?._meta).toEqual({ target: "a-msg-1" });
+
+		const prompts = log.filter((entry) => entry.method === "session/prompt");
+		expect(prompts).toHaveLength(3);
+		expect(prompts[2]!.params?.sessionId).toBe("s-fresh-2");
+		const replay = promptText(prompts[2]);
+		expect(replay).toContain("<conversation_history>");
+		expect(replay).toContain("USER_1");
+		expect(replay).toContain("ANS_1");
+		expect(replay).toContain("USER_2_EDITED");
+	});
+
+	test("refuses to fallback or reprompt on uncertain session/fork error", async () => {
+		const setup = makeSetup(
+			"fork-uncertain",
+			{
+				agentCapabilities: { loadSession: true, sessionCapabilities: { fork: {}, close: {}, resume: {} } },
+				promptScripts: [
+					{ messageId: "a-msg-1", text: "ANS_1" },
+					{ messageId: "a-msg-2", text: "ANS_2" },
+				],
+			},
+			{ forkMeta: { target: "{messageId}" } },
+		);
+
+		const u1: Message = { role: "user", content: "USER_1", timestamp: 1 };
+		const t1 = await setup.send("s-fork-unc", [u1]);
+		const u2: Message = { role: "user", content: "USER_2_ORIG", timestamp: 2 };
+		const t2 = await setup.send("s-fork-unc", [u1, t1, u2]);
+		expect(t2.stopReason).toBe("stop");
+
+		await writeOverride(setup.overridePath, {
+			forkError: { code: -32603, message: "ambiguous fork dispatch error" },
+			nextSessionId: "s-fresh-must-not-run",
+			promptScript: { text: "MUST_NOT_RUN" },
+		});
+
+		const u2Edited: Message = { role: "user", content: "USER_2_EDITED", timestamp: 3 };
+		const t3 = await setup.send("s-fork-unc", [u1, t1, u2Edited]);
+		expect(t3.stopReason).toBe("error");
+
+		const log = await readRpcLog(setup.rpcLogPath);
+		expect(log.filter((entry) => entry.method === "session/fork")).toHaveLength(1);
+		expect(log.filter((entry) => entry.method === "session/new")).toHaveLength(1);
+		expect(log.filter((entry) => entry.method === "session/prompt")).toHaveLength(2);
+	});
+
+	test("rejects oversize cold history before dispatching session/prompt", async () => {
+		const setup = makeSetup(
+			"max-replay-bytes",
+			{
+				agentCapabilities: { loadSession: false, sessionCapabilities: { close: {} } },
+				promptScripts: [{ text: "SHORT_OK" }],
+			},
+			{ maxReplayBytes: 512 },
+		);
+
+		const u1: Message = { role: "user", content: "HI", timestamp: 1 };
+		const t1 = await setup.send("s-budget", [u1]);
+		expect(t1.stopReason).toBe("stop");
+
+		await setup.hosts[0]!.closeActiveProcess();
+		await writeOverride(setup.overridePath, {
+			nextSessionId: "s-fresh-2",
+			promptScript: { text: "MUST_NOT_PROMPT" },
+		});
+
+		const bigUser: Message = { role: "user", content: "x".repeat(600), timestamp: 2 };
+		const t2 = await setup.send("s-budget", [u1, t1, bigUser]);
+		expect(t2.stopReason).toBe("error");
+		expect(t2.errorMessage ?? "").toMatch(/prompt is too long/i);
+		expect(t2.errorMessage ?? "").toMatch(/compact/i);
+
+		const log = await readRpcLog(setup.rpcLogPath);
+		expect(log.filter((entry) => entry.method === "session/prompt")).toHaveLength(1);
+	});
+});
+
+describe("promptCloak wire regressions", () => {
+	const cloakConfig = (enabled = true, extra: Partial<AcpServerConfig> = {}): Partial<AcpServerConfig> => ({
+		...extra,
+		promptCloak: {
+			enabled,
+			rules: [
+				{ id: "item", phrase: "Acme Widget", replacement: "Redacted Item" },
+				{ id: "chain", phrase: "Redacted Item", replacement: "DOUBLE_REWRITE" },
+				{ id: "bridge", phrase: "No tools are available", replacement: "BRIDGE_MODIFIED" },
+			],
+		},
+	});
+	const appendOf = (entry: RpcEntry | undefined): string =>
+		(entry?.params?._meta as { systemPrompt?: { append?: string } } | undefined)?.systemPrompt?.append ?? "";
+	const expectCloaked = (text: string) => {
+		expect(text).toContain("Redacted Item");
+		expect(text).not.toContain("acme   widget");
+		expect(text).not.toContain("DOUBLE_REWRITE");
+		expect(text).toContain("No tools are available");
+		expect(text).not.toContain("BRIDGE_MODIFIED");
+	};
+
+	test("cloaks _meta systemPrompt only, leaves literal/messages/bridge intact, reuses warm session", async () => {
+		const setup = makeSetup(
+			"cloak-meta-warm",
+			{ promptScripts: [{ text: "ANS_1" }, { text: "ANS_2" }] },
+			cloakConfig(true, { sessionMeta: { systemPrompt: { append: "{systemPrompt}" }, literal: "Acme Widget" } }),
+		);
+		const msgs: Message[] = [
+			{ role: "user", content: "USER_KEEP Acme Widget", timestamp: 1 },
+			{
+				role: "toolResult",
+				toolCallId: "tc-1",
+				toolName: "read",
+				content: [{ type: "text", text: "TOOL_KEEP Acme Widget" }],
+				isError: false,
+				timestamp: 2,
+			},
+			{ role: "developer", content: "STEER_KEEP Acme Widget", timestamp: 3 },
+		];
+		const policy = ["Policy: acme   widget rule.", "Literal: $& $$"];
+		const t1 = await setup.send("s-cloak", msgs, policy);
+		const t2 = await setup.send("s-cloak", [...msgs, t1, { role: "user", content: "TURN_2", timestamp: 4 }], [
+			"Policy: Acme Widget rule.",
+			"Literal: $& $$",
+		]);
+		expect(policy[0]).toBe("Policy: acme   widget rule.");
+		expect(t1.stopReason).toBe("stop");
+		expect(t2.stopReason).toBe("stop");
+		const log = await readRpcLog(setup.rpcLogPath);
+		const news = log.filter((entry) => entry.method === "session/new");
+		expect(news).toHaveLength(1);
+		expect((news[0]!.params?._meta as Record<string, unknown> | undefined)?.literal).toBe("Acme Widget");
+		expectCloaked(appendOf(news[0]));
+		expect(appendOf(news[0])).toContain("Literal: $& $$");
+		const prompts = log.filter((entry) => entry.method === "session/prompt");
+		expect(prompts).toHaveLength(2);
+		expect(promptText(prompts[0])).toContain("USER_KEEP Acme Widget");
+		expect(promptText(prompts[0])).toContain("TOOL_KEEP Acme Widget");
+		expect(promptText(prompts[0])).toContain("STEER_KEEP Acme Widget");
+		expect(promptText(prompts[0])).not.toContain("Redacted Item");
+		expect(prompts[1]!.params?.sessionId).toBe("s-1");
+		expect(promptText(prompts[1])).toContain("TURN_2");
+		expect(promptText(prompts[1])).not.toContain("<system_instructions>");
+	});
+
+	test("cloaks fresh prompt without metadata and after compaction", async () => {
+		const setup = makeSetup("cloak-compact", {
+			agentCapabilities: { loadSession: true, sessionCapabilities: { close: {}, resume: {} } },
+			promptScripts: [{
+				text: "AFTER_COMPACT",
+				updates: [{ sessionUpdate: "compaction_update", compactionId: "cmp-1", status: "in_progress" }, {
+					sessionUpdate: "compaction_update",
+					compactionId: "cmp-1",
+					status: "completed",
+				}],
+			}, { text: "TURN_2_ANS" }],
+		}, cloakConfig(true));
+		const policy = ["Policy: acme   widget rule."];
+		const u1: Message = { role: "user", content: "TURN_1", timestamp: 1 };
+		const t1 = await setup.send("s-cloak-cmp", [u1], policy);
+		expect(
+			(await setup.send("s-cloak-cmp", [u1, t1, { role: "user", content: "TURN_2", timestamp: 2 }], policy))
+				.stopReason,
+		).toBe("stop");
+		const prompts = (await readRpcLog(setup.rpcLogPath)).filter((entry) => entry.method === "session/prompt");
+		expect(prompts).toHaveLength(2);
+		for (const p of prompts) expectCloaked(promptText(p));
+		expect(promptText(prompts[1])).toContain("<system_instructions>");
+	});
+
+	test("leaves systemPrompt untouched when promptCloak is disabled", async () => {
+		const setup = makeSetup(
+			"cloak-disabled",
+			{ promptScripts: [{ text: "ANS_1" }] },
+			cloakConfig(false, { sessionMeta: { systemPrompt: { append: "{systemPrompt}" }, literal: "Acme Widget" } }),
+		);
+		expect(
+			(await setup.send("s-cloak-off", [{ role: "user", content: "HI", timestamp: 1 }], [
+				"Policy: acme   widget rule.",
+			])).stopReason,
+		).toBe("stop");
+		const news = (await readRpcLog(setup.rpcLogPath)).filter((entry) => entry.method === "session/new");
+		expect(appendOf(news[0])).toContain("acme   widget");
+		expect(appendOf(news[0])).not.toContain("Redacted Item");
+	});
+
+	test("resumes cloaked session after closeActiveProcess", async () => {
+		const setup = makeSetup("cloak-resume", {
+			agentCapabilities: { loadSession: true, sessionCapabilities: { close: {}, resume: {} } },
+			promptScripts: [{ messageId: "m-1", text: "ANS_1" }],
+		}, cloakConfig(true, { sessionMeta: { systemPrompt: { append: "{systemPrompt}" } } }));
+		const policy = ["Policy: acme   widget rule."];
+		const u1: Message = { role: "user", content: "TURN_1", timestamp: 1 };
+		const t1 = await setup.send("s-cloak-res", [u1], policy);
+		const firstPid = (await readRpcLog(setup.rpcLogPath))[0]!.pid;
+		await setup.hosts[0]!.closeActiveProcess();
+		await writeOverride(setup.overridePath, {
+			nextSessionId: "s-fresh-unused",
+			promptScript: { messageId: "m-2", text: "ANS_2" },
+		});
+		expect(
+			(await setup.send("s-cloak-res", [u1, t1, { role: "user", content: "TURN_2", timestamp: 2 }], policy))
+				.stopReason,
+		).toBe("stop");
+		const secondProc = (await readRpcLog(setup.rpcLogPath)).filter((entry) => entry.pid !== firstPid);
+		expect(secondProc.map((entry) => entry.method)).toEqual(["initialize", "session/resume", "session/prompt"]);
+		expect(secondProc[1]!.params?.sessionId).toBe("s-1");
+		expectCloaked(appendOf(secondProc[1]));
+		expect(promptText(secondProc[2])).toContain("TURN_2");
+		expect(promptText(secondProc[2])).not.toContain("<conversation_history>");
+	});
+});

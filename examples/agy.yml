@@ -1,0 +1,53 @@
+# Save as ~/.omp/agent/acp.yml or merge the agy entry into your existing servers map.
+# Run `agy acp --login` in a terminal before using this provider.
+servers:
+  agy:
+    name: Antigravity
+    command: agy
+    args: [acp, --stdio, --agent, omp-bridge, --gemini-dir, "{stateDir}", --disable-telemetry]
+    loginArgs: [acp, --login]
+    env:
+      AGY_CLI_DISABLE_AUTO_UPDATE: "1"
+
+    # Use OMP's tools and pass its system prompt to the ACP session.
+    mcpTransport: auto
+    liveToolUpdates: true
+    mcpToolMeta:
+      antigravity/alwaysLoad: true
+    sessionMeta:
+      antigravity:
+        enabledTools: []
+        systemPrompt:
+          append: "{systemPrompt}"
+    stageFiles:
+      config/agents/omp-bridge.md: |
+        ---
+        name: omp-bridge
+        description: Host-provided system prompt and tools.
+        mainAgent: true
+        subagent: false
+        tools: []
+        inheritMcp: true
+        inheritCustomizations: false
+        excludeDefaultComponents: true
+        ---
+
+    # Antigravity retries 429s internally. Avoid another round of host retries.
+    serverRetriesRateLimits: true
+    diagnostics: true
+    runtime:
+      reuse: true
+      maxIdleProcesses: 2
+      idleTimeoutMs: 300000
+
+    # Optional: agy may omit the context size when switching between models.
+    # Keep only limits you have confirmed for your account. These do not add models.
+    modelOverrides:
+      gemini-4-neon: { contextWindow: 1048576 }
+      gemini-4-carbon: { contextWindow: 1048576 }
+      gemini-helium: { contextWindow: 1048576 }
+      gemini-4-hydrogen: { contextWindow: 1048576 }
+      gemini-pro-orchestrator-neon: { contextWindow: 1048576 }
+      gemini-pro-orchestrator: { contextWindow: 1048576 }
+      claude-opus-5-5: { contextWindow: 1000000 }
+      claude-sonnet-5-5: { contextWindow: 1000000 }
