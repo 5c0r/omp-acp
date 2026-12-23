@@ -19,6 +19,9 @@ Choose a configuration **before starting OMP**. If `~/.omp/agent/acp.yml` does n
 
 ### Antigravity
 
+> [!CAUTION]
+> This is an unofficial integration. Users of OMP's separate Antigravity CLI provider have [reported account suspensions with `403 TOS_VIOLATION`](https://github.com/can1357/oh-my-pi/issues/19343). Check that your account permits third-party clients before connecting. If you see that error, stop retrying and contact the provider.
+
 1. Install the Antigravity CLI (`agy`) and run `agy acp --login` in a terminal.
 2. Save [examples/agy.yml](examples/agy.yml) as `~/.omp/agent/acp.yml`. If the file exists, merge the `agy` entry under `servers`, replacing only the old `agy` entry. Keep the `stageFiles` block: the extension writes `omp-bridge.md` for you.
 3. Start `omp` in a trusted directory. Run `/acp doctor agy` and check that it lists model IDs. If you edited the configuration while OMP was open, run `/acp reload` first.
@@ -93,9 +96,39 @@ providers:
     agy: 4
 ```
 
-Four is an example, not a server limit. Lower it if you see HTTP 429s. When a server already retries rate limits internally, `serverRetriesRateLimits: true` in its `acp.yml` entry tells OMP those retries are exhausted. It cannot reset upstream quotas.
+Four is an example, not a server limit. Lower it if concurrent requests start failing. If the server already retries 429s internally, set `serverRetriesRateLimits: true` in its `acp.yml` entry to tell OMP those retries are exhausted.
 
-The Antigravity example also enables reuse for eligible requests. `runtime.maxIdleProcesses` limits spare workers, not running requests or retained sessions. Use `/acp status` to distinguish active processes from the idle pool. Omit the `runtime` block to leave pooling off.
+## Quirks and caveats
+
+### A 429 can look like a hang
+
+`agy` can [retry for over two minutes without sending ACP progress updates](https://github.com/google-antigravity/antigravity-cli/issues/2116). Sending the prompt again during that pause can add another request. A successful `/acp doctor` checks discovery, not whether the next prompt will be accepted.
+
+If the error names a specific quota and reset time, follow that guidance. A generic `RESOURCE_EXHAUSTED` alone does not identify the cause. Users have [reported 429s in OMP while the same account worked in the CLI](https://github.com/can1357/oh-my-pi/issues/20351). Changing MCP transport does not change your quota.
+
+`promptCloak` is an optional rewrite of the outgoing system prompt. It does not redact user messages or tool results. Don't rely on it to protect secrets or resolve rate limits.
+
+### Four concurrent requests can leave more than four processes
+
+`maxInFlightRequests` limits requests, not subprocesses. In `/acp status`, `active` counts live session processes outside the pool, including ones waiting for another turn. `idle` counts spare workers in the pool.
+
+| Setting under `servers.<id>` | What it controls |
+| --- | --- |
+| `idleTimeoutMs` | How long to keep an inactive session process alive (default 10 minutes). |
+| `runtime.idleTimeoutMs` | How long a spare worker stays in the pool (default 5 minutes). |
+| `runtime.maxIdleProcesses` | How many spare workers to keep per server (default 2). |
+
+Pooling is off unless `runtime.reuse: true`. Only eligible one-off requests without tools can share a worker. Tool-using subagents can keep separate processes even with pooling enabled.
+
+### A model is listed but a tool is missing
+
+The bridge exposes the tools OMP supplies for that turn. It does not forward your entire MCP configuration or give subagents the parent session's permissions. Check whether the tool is available to that agent in OMP first. The ACP server must also support client-provided MCP tools. Discovery alone doesn't test tool execution.
+
+If an edit fails with a stale hashline tag, have the model read the file again and use the new `[PATH#TAG]` header. Retrying the identical patch will keep failing.
+
+### Resuming a session can resend history
+
+When a server cannot resume or load a session, the extension may send the conversation history to a new session. This can consume input tokens. If replay exceeds `maxReplayBytes`, compact the conversation or start a new one. The replay limit counts UTF-8 bytes, not model tokens.
 
 ## Update or remove
 
@@ -119,6 +152,15 @@ bun test
 bun run typecheck  # requires tsc on PATH
 ```
 
+## Credits and references
+
+- [ackneal/pi-agy-bridge](https://github.com/ackneal/pi-agy-bridge) showed how to keep the host in charge of tool execution while an ACP turn waits for results. See its [turn handling](https://github.com/ackneal/pi-agy-bridge/blob/eebe610a75707744ee74b8cd59c31f83f76f75a7/src/extension/provider/turn.ts).
+- [oh-my-pi's Antigravity provider](https://github.com/can1357/oh-my-pi/tree/v19.8.10/packages/ai/src/providers/antigravity-cli) informed how we [hold tool calls between OMP steps](https://github.com/can1357/oh-my-pi/blob/v19.8.10/packages/ai/src/providers/antigravity-cli/host.ts). The generated agent profile adapts its [bridge template](https://github.com/can1357/oh-my-pi/blob/v19.8.10/packages/ai/src/providers/antigravity-cli/agent.md). OMP's [hashline instructions](https://github.com/can1357/oh-my-pi/blob/v19.8.10/packages/coding-agent/src/edit/hashline-compact.md) are the reference for the edit tool syntax.
+- [SenCha930511/omp-antigravity-acp-provider](https://github.com/SenCha930511/omp-antigravity-acp-provider), derived from [zacbemis/pi-antigravity-acp-provider](https://github.com/zacbemis/pi-antigravity-acp-provider), inspired the [worker pool](https://github.com/SenCha930511/omp-antigravity-acp-provider/blob/v0.5.1/extension/runtime-pool.ts), [prompt inactivity checks](https://github.com/SenCha930511/omp-antigravity-acp-provider/blob/v0.5.1/extension/runtime/acp/prompt-watchdog.ts) and [optional prompt rewriting](https://github.com/SenCha930511/omp-antigravity-acp-provider/blob/v0.5.1/extension/prompt-cloak.ts). [Issue #92](https://github.com/SenCha930511/omp-antigravity-acp-provider/issues/92) helped explain missing tool descriptions.
+- [T3 Code's ACP adapter](https://github.com/pingdotgg/t3code/blob/719a641eda87658a0775f12934f82979340f8ecf/apps/server/src/provider/acp/AntigravityAcpSupport.ts) and [cold-start report](https://github.com/pingdotgg/t3code/issues/44262) provided a comparison for process startup, authentication and MCP loading.
+
 ## License
 
 [MIT](LICENSE)
+
+The bridge template is also [MIT-licensed](https://github.com/can1357/oh-my-pi/blob/v19.8.10/LICENSE). Copyright (c) 2025 Mario Zechner, (c) 2025-2026 Can Bölük, (c) 2026 Stencil Labs, Inc.
