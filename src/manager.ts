@@ -9,7 +9,7 @@ import type {
 	OAuthLoginCallbacks,
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
-import type { ExtensionAPI, ExtensionCommandContext, ProviderModelConfig } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, ProviderModelConfig } from "@oh-my-pi/pi-coding-agent";
 import { AcpSubprocessClient, redactSecrets } from "./acp/client";
 import { addUserAcpServer } from "./config/add";
 import { ensureDefaultAcpConfig } from "./config/defaults";
@@ -21,6 +21,7 @@ import { McpToolBridge } from "./mcp/bridge";
 import { buildProviderModels, discoverAcpModels } from "./provider/discovery";
 import { AcpRuntimePool } from "./provider/runtime-pool";
 import { createAcpStreamSimple } from "./provider/stream";
+import { AcpQuotaReader } from "./provider/usage";
 import type { AcpSessionHost } from "./session/host";
 import { stableStringify } from "./session/reconcile";
 import { StepWriter } from "./session/step-writer";
@@ -33,6 +34,7 @@ const ACP_ACTIONS = [
 	{ name: "add", usage: " [id]", description: "Add a server to this profile" },
 	{ name: "reload", description: "Reload configuration and refresh models" },
 	{ name: "doctor", usage: " [id]", description: "Check one server or all enabled servers" },
+	{ name: "usage", usage: " [id]", description: "Show one ACP server's quota or why it is unavailable" },
 ];
 const ACP_USAGE = `/acp [${ACP_ACTIONS.map(({ name, usage = "" }) => name + usage).join(" | ")}]`;
 
@@ -49,12 +51,13 @@ function completeAcpArgs(prefix: string, configs: ReadonlyMap<string, AcpServerC
 			}));
 		return matches.length ? matches : null;
 	}
-	if (action !== "doctor" || extra !== undefined) return null;
+	if ((action !== "doctor" && action !== "usage") || extra !== undefined) return null;
 
 	// OMP replaces the entire argument prefix, not just the server ID.
 	const matches = [...configs]
 		.filter(([key, config]) => config.enabled !== false && key.startsWith(id))
-		.map(([key, config]) => ({ value: `doctor ${key} `, label: key, description: config.name }));
+		.filter(([, config]) => action !== "usage" || config.usage?.enabled)
+		.map(([key, config]) => ({ value: `${action} ${key} `, label: key, description: config.name }));
 	return matches.length ? matches : null;
 }
 
@@ -104,6 +107,8 @@ export class AcpProviderManager {
 	readonly #epochs = new Map<string, number>();
 	readonly #inFlightDiscoveries = new Map<string, InFlightDiscovery>();
 	readonly #activeDoctorProbes = new Map<string, Set<ActiveProbe>>();
+	readonly #quotaReaders = new Map<string, AcpQuotaReader>();
+	#quotaUI?: ExtensionContext["ui"];
 	readonly #diagnostics = new Map<string, AcpDiagnostics>();
 
 	#pi: ExtensionAPI | undefined;
@@ -128,13 +133,19 @@ export class AcpProviderManager {
 		await this.#applyLoadedConfig(loaded);
 
 		pi.registerCommand("acp", {
-			description: "Add, inspect, reload, or health-check ACP providers",
+			description: "Manage ACP providers, check quota or diagnose a connection",
 			getArgumentCompletions: prefix => completeAcpArgs(prefix, this.#configs),
 			handler: async (args, ctx) => {
 				await this.handleCommand(args, ctx);
 			},
 		});
 
+		const bindIndicators = (_event: unknown, ctx: ExtensionContext) => {
+			this.#quotaUI = ctx.hasUI ? ctx.ui : undefined;
+			for (const id of this.#quotaReaders.keys()) this.#renderQuota(id);
+		};
+		pi.on("session_start", bindIndicators);
+		pi.on("session_switch", bindIndicators);
 		pi.on("session_shutdown", async () => {
 			await this.closeAll();
 		});
@@ -306,6 +317,25 @@ export class AcpProviderManager {
 			return;
 		}
 
+		if (sub === "usage" && tokens.length <= 2) {
+			const current = ctx.model?.provider;
+			let id = tokens[1];
+			if (!id && current && this.#quotaReaders.has(current)) id = current;
+			if (!id && this.#quotaReaders.size === 1) id = [...this.#quotaReaders.keys()][0];
+			const reader = this.#quotaReaders.get(id);
+			if (!reader) {
+				const choices = [...this.#quotaReaders.keys()].join(", ");
+				ctx.ui.notify(choices ? `Choose a quota-enabled server: /acp usage <id> (${choices})` :
+					"No quota readers enabled. Set usage.enabled: true in your user acp.yml.", "warning");
+				return;
+			}
+			const report = await reader.read();
+			if (this.#quotaReaders.get(reader.provider.id) === reader) {
+				ctx.ui.notify(`ACP ${id} · ${reader.describe(true)}`, report ? "info" : "warning");
+			}
+			return;
+		}
+
 		if (sub === "doctor") {
 			const targetId = tokens[1];
 			const report = await this.runDoctor(targetId, ctx.cwd);
@@ -398,6 +428,17 @@ export class AcpProviderManager {
 		}
 	}
 
+	#renderQuota(id: string): void {
+		if (!this.#quotaUI) return;
+		const reader = this.#quotaReaders.get(id);
+		const enabled = this.#configs.get(id)?.usage?.showIndicator;
+		try {
+			this.#quotaUI.setStatus(`omp-acp.usage.${id}`, enabled && reader ? `ACP ${id} · ${reader.describe()}` : undefined);
+		} catch {
+			// A detached UI must not interrupt usage reporting or teardown.
+		}
+	}
+
 	formatStatus(cwd = this.#cwd): string {
 		const agentDir = this.#hostBindings.getAgentDir();
 		const lines: string[] = [
@@ -424,6 +465,7 @@ export class AcpProviderManager {
 				).length;
 				const statusParts = [
 					enabled ? "enabled" : "disabled",
+					...(config.name && config.name !== id ? [config.name] : []),
 					`transport=${transport}`,
 					`bin=${binary ?? `MISSING (${config.command})`}`,
 					`models=${models.length}`,
@@ -431,6 +473,8 @@ export class AcpProviderManager {
 					`idle=${idleSessions}`,
 				];
 				lines.push(`    - ${id}: ${statusParts.join(", ")}`);
+				const quota = this.#quotaReaders.get(id);
+				if (quota) lines.push(`      quota: ${quota.describe()}`);
 				if (meta?.lastDiscoveryError) {
 					lines.push(`      error: ${meta.lastDiscoveryError}`);
 				}
@@ -576,14 +620,16 @@ export class AcpProviderManager {
 			...this.#configs.keys(),
 			...this.#inFlightDiscoveries.keys(),
 			...this.#activeDoctorProbes.keys(),
+			...this.#quotaReaders.keys(),
 			...this.#hosts.keys(),
 			...this.#pools.keys(),
 			...this.#metadata.keys(),
 			...this.#models.keys(),
 		]);
 		for (const id of serverIds) {
-			this.#invalidateServer(id, true);
+			probeCleanups.push(this.#invalidateServer(id));
 		}
+		this.#quotaUI = undefined;
 		const disposals: Promise<void>[] = [];
 		for (const [serverId, set] of this.#hosts) {
 			const diag = this.#diagnostics.get(serverId);
@@ -637,21 +683,22 @@ export class AcpProviderManager {
 			const prevDigest = this.#configDigests.get(prevId);
 			if (!nextCfg || nextCfg.enabled === false) {
 				removedOrDisabledIds.add(prevId);
-				const poolClosure = this.#invalidateServer(prevId, true);
+				const poolClosure = this.#invalidateServer(prevId);
 				await this.#closeHostsForServer(prevId, "reason.dispose_reload");
 				await poolClosure;
 			} else if (nextDigest !== prevDigest) {
 				changedIds.add(prevId);
-				const poolClosure = this.#invalidateServer(prevId, true);
+				const poolClosure = this.#invalidateServer(prevId);
 				await this.#closeHostsForServer(prevId, "reason.dispose_reload");
 				await poolClosure;
 			}
 		}
 
-		// Unregister providers that were removed or disabled.
+		// OMP retains an existing usage override when re-registering without one.
 		if (this.#pi) {
 			for (const regId of [...this.#registeredIds]) {
-				if (!nextEnabledIds.has(regId)) {
+				const droppedUsage = this.#configs.get(regId)?.usage?.enabled && !loaded.servers.get(regId)?.usage?.enabled;
+				if (!nextEnabledIds.has(regId) || droppedUsage) {
 					this.#pi.unregisterProvider(regId);
 					this.#registeredIds.delete(regId);
 				}
@@ -689,7 +736,7 @@ export class AcpProviderManager {
 		const stalePoolClosures: Promise<void>[] = [];
 		for (const id of [...changedIds, ...removedOrDisabledIds]) {
 			if (this.#inFlightDiscoveries.has(id) || this.#activeDoctorProbes.has(id) || this.#pools.has(id)) {
-				stalePoolClosures.push(this.#invalidateServer(id, true));
+				stalePoolClosures.push(this.#invalidateServer(id));
 			}
 		}
 		if (stalePoolClosures.length > 0) {
@@ -723,15 +770,22 @@ export class AcpProviderManager {
 		const staticModels = config.models?.length
 			? buildProviderModels([], config, { supportsImagePrompt: false })
 			: [];
+		let quota = this.#quotaReaders.get(serverId);
+		if (!quota && config.usage?.enabled) {
+			quota = new AcpQuotaReader(serverId, config, this.#hostBindings.getAgentDir(), config.usage, () => this.#renderQuota(serverId));
+			this.#quotaReaders.set(serverId, quota);
+			this.#renderQuota(serverId);
+		}
 		this.#pi!.registerProvider(serverId, {
 			api: "acp",
 			baseUrl: `acp://${serverId}`,
 			apiKey: ENABLED_SENTINEL,
+			...(quota ? { usage: quota.provider } : {}),
 			...(staticModels.length > 0 ? { models: staticModels } : {}),
 			streamSimple: (model, context, options) => this.streamSimple(model, context, options),
 			fetchDynamicModels: async () => this.fetchModels(serverId),
 			oauth: {
-				name: `${config.name ?? serverId} (ACP)`,
+				name: config.name ?? `${serverId} (ACP)`,
 				login: (callbacks) => this.login(serverId, callbacks),
 				refreshToken: async credentials => credentials,
 				getApiKey: () => ENABLED_SENTINEL,
@@ -752,7 +806,7 @@ export class AcpProviderManager {
 		return signal.aborted || !this.#isConfigEpochCurrent(serverId, config, epoch);
 	}
 
-	#invalidateServer(serverId: string, clearCached: boolean): Promise<void> {
+	async #invalidateServer(serverId: string, reason: "retire" | "login" = "retire"): Promise<void> {
 		this.#epochs.set(serverId, this.#getEpoch(serverId) + 1);
 
 		const inFlight = this.#inFlightDiscoveries.get(serverId);
@@ -773,11 +827,14 @@ export class AcpProviderManager {
 			}
 		}
 
-		if (clearCached) {
-			this.#metadata.delete(serverId);
-			this.#models.delete(serverId);
+		this.#metadata.delete(serverId);
+		this.#models.delete(serverId);
+		const quota = this.#quotaReaders.get(serverId);
+		if (quota && reason === "retire") {
+			this.#quotaReaders.delete(serverId);
+			this.#renderQuota(serverId);
 		}
-		return this.#invalidatePool(serverId);
+		await Promise.all([this.#invalidatePool(serverId), quota?.invalidate(reason === "retire")]);
 	}
 
 	#getOrCreatePool(serverId: string, config: AcpServerConfig): AcpRuntimePool {
@@ -937,7 +994,7 @@ export class AcpProviderManager {
 				);
 			}
 			if (!this.#shuttingDown && this.#configs.get(serverId) === config) {
-				await this.#invalidateServer(serverId, true);
+				await this.#invalidateServer(serverId, "login");
 			}
 			return {
 				access: ENABLED_SENTINEL,
@@ -985,7 +1042,7 @@ export class AcpProviderManager {
 				await client.authenticate({ methodId: method.id }, callbacks.signal);
 			}
 			if (!this.#shuttingDown && this.#configs.get(serverId) === config) {
-				await this.#invalidateServer(serverId, true);
+				await this.#invalidateServer(serverId, "login");
 			}
 			return {
 				access: ENABLED_SENTINEL,

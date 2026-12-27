@@ -1,0 +1,78 @@
+diff --git a/packages/coding-agent/src/modes/view-model/overlays/model-browser.ts b/packages/coding-agent/src/modes/view-model/overlays/model-browser.ts
+--- a/packages/coding-agent/src/modes/view-model/overlays/model-browser.ts
++++ b/packages/coding-agent/src/modes/view-model/overlays/model-browser.ts
+@@ -6,10 +6,11 @@
+ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
+ import type { Model } from "@oh-my-pi/pi-ai";
+-import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
++import { getOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
++import { authPolicyFor, providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+ import { resolveCatalogAxis } from "@oh-my-pi/pi-catalog/compat/resolve";
+ import { getEffectiveTokenCost, getModelPricingStatus, modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+ import { type ModelKind, type ModelPricingStatus, modelKind } from "@oh-my-pi/pi-catalog/types";
+ import { joinText } from "@oh-my-pi/pi-tui/text/spans";
+-import { errorMessage } from "@oh-my-pi/pi-utils";
++import { errorMessage, sanitizeText } from "@oh-my-pi/pi-utils";
+ import type { TspPickerColumn, TspPickerMark, TspText } from "@oh-my-pi/pi-wire";
+ import { configuredProviderIcon, logoIcon } from "../../../config/provider-icons";
+@@ -772,8 +773,15 @@ function searchTier(query: string, id: string, selector: string): number {
+ }
+
++/** Prefer catalog labels, then the name an extension registered for sign-in. */
++export function pickerProviderName(provider: string): string {
++	if (authPolicyFor(provider)) return providerDisplayName(provider);
++	const name = getOAuthProvider(provider)?.name;
++	return (name && sanitizeText(name).replace(/\s+/g, " ").trim()) || provider;
++}
++
+ /** Search by selector, model or provider display name, or the `free` price label. */
+ export function modelSearchText(item: ModelBrowserItem): string {
+ 	const selector = `${item.provider}/${modelLabelSearchText(item)}`;
+-	const name = providerDisplayName(item.provider);
++	const name = pickerProviderName(item.provider);
+ 	return name !== item.provider ? `${name} ${selector}` : selector;
+ }
+diff --git a/packages/coding-agent/src/ui/overlays/pickers/model-hub-state.ts b/packages/coding-agent/src/ui/overlays/pickers/model-hub-state.ts
+--- a/packages/coding-agent/src/ui/overlays/pickers/model-hub-state.ts
++++ b/packages/coding-agent/src/ui/overlays/pickers/model-hub-state.ts
+@@ -29,5 +29,4 @@ import { configuredProviderIconValue, ternLogo } from "../../../config/provider-
+ import {
+ 	providerAccessOff,
+-	providerDisplayName,
+ 	providerManageUrl,
+ 	providerRequiredScope,
+@@ -39,4 +38,5 @@ import {
+ 	type ModelBrowserItem,
+ 	type ModelRoleLookup,
++	pickerProviderName,
+ 	type ResolvedModelRoleValue,
+ 	type RoleAssignments,
+@@ -787,5 +787,5 @@ export class ModelHubState {
+ 			id: `provider:${providerId}`,
+ 			kind: "provider",
+-			label: `${providerDisplayName(providerId)}${!isLocked && this.accessOff(providerId) ? " (off)" : ""}`,
++			label: `${pickerProviderName(providerId)}${!isLocked && this.accessOff(providerId) ? " (off)" : ""}`,
+ 			providerId,
+ 			locked: isLocked,
+diff --git a/packages/coding-agent/src/ui/overlays/pickers/model-picker.tsx b/packages/coding-agent/src/ui/overlays/pickers/model-picker.tsx
+--- a/packages/coding-agent/src/ui/overlays/pickers/model-picker.tsx
++++ b/packages/coding-agent/src/ui/overlays/pickers/model-picker.tsx
+@@ -21,5 +21,4 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+ import type { TspPickerLevel, TspPickerScope } from "@oh-my-pi/pi-wire";
+ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+-import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+ import { formatModelString } from "../../../config/model-resolver";
+ import { MODEL_SPEED_TIERS, modelSpeedError } from "../../../config/service-tier";
+@@ -37,4 +36,5 @@ import {
+ 	type ModelBrowserRegistry,
+ 	type ModelBrowserSource,
++	pickerProviderName,
+ 	providerMark,
+ 	type SessionModelScope,
+@@ -310,5 +310,5 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
+ 			.map(provider => ({
+ 				id: `${PROVIDER_SCOPE}${provider}`,
+-				label: providerDisplayName(provider),
++				label: pickerProviderName(provider),
+ 				mark: providerMark(provider),
+ 				count: counts.get(provider),

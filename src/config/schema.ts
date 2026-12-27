@@ -4,6 +4,8 @@ import type {
 	AcpModelDefinition,
 	AcpRuntimeConfig,
 	AcpServerConfig,
+	AcpUsageConfig,
+	AcpUsageSource,
 	McpTransportMode,
 	PromptCloakConfig,
 	PromptCloakRule,
@@ -111,6 +113,63 @@ function parseBoundedInt(
 
 function parseTimeoutMs(value: unknown, field: string): { ok: true; value: number } | { ok: false; error: string } {
 	return parseBoundedInt(value, field, MAX_TIMEOUT_MS);
+}
+
+function parseUsageConfig(raw: unknown): { ok: true; value: AcpUsageConfig } | { ok: false; error: string } {
+	if (!isPlainRecord(raw) || typeof raw.enabled !== "boolean") {
+		return { ok: false, error: "usage.enabled must be a boolean" };
+	}
+	const keys = ["enabled", "command", "args", "format", "onDemandOnly", "showIndicator", "cacheTtlMs", "timeoutMs", "modelGroups"];
+	if (Object.keys(raw).some(key => !keys.includes(key))) return { ok: false, error: "unsupported usage setting" };
+	let source: AcpUsageSource;
+	if (raw.format === "command-json") {
+		const parsed = parseStringArray(raw.args, "usage.args");
+		if (!parsed.ok || !parsed.value.length || parsed.value.some(arg => !arg.trim() || arg.includes("\0"))) {
+			return { ok: false, error: "command-json requires usage.args as a non-empty list of arguments" };
+		}
+		if (raw.command !== undefined) return { ok: false, error: "command-json cannot set usage.command" };
+		source = { format: "command-json", args: parsed.value };
+	} else {
+		if (raw.format !== undefined && raw.format !== "markdown-quota") {
+			return { ok: false, error: "usage.format must be markdown-quota or command-json" };
+		}
+		if (raw.args !== undefined) return { ok: false, error: "usage.args requires command-json" };
+		const command = raw.command === undefined ? "/usage" : raw.command;
+		if (typeof command !== "string" || !/^\/[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(command)) {
+			return { ok: false, error: "usage.command must be a bare slash command" };
+		}
+		source = { format: "markdown-quota", command };
+	}
+	if (raw.onDemandOnly !== undefined && raw.onDemandOnly !== true) {
+		return { ok: false, error: "usage.onDemandOnly must be true" };
+	}
+	if (raw.showIndicator !== undefined && typeof raw.showIndicator !== "boolean") {
+		return { ok: false, error: "usage.showIndicator must be a boolean" };
+	}
+	const timeout = parseTimeoutMs(raw.timeoutMs === undefined ? 10_000 : raw.timeoutMs, "usage.timeoutMs");
+	if (!timeout.ok) return timeout;
+	const ttl = parseTimeoutMs(raw.cacheTtlMs === undefined ? 300_000 : raw.cacheTtlMs, "usage.cacheTtlMs");
+	if (!ttl.ok) return ttl;
+	const modelGroups: Record<string, string[]> = Object.create(null);
+	if (raw.modelGroups !== undefined) {
+		if (!isPlainRecord(raw.modelGroups)) return { ok: false, error: "usage.modelGroups must be a mapping" };
+		for (const [label, ids] of Object.entries(raw.modelGroups)) {
+			const key = label.trim().toLowerCase();
+			const parsed = parseStringArray(ids, "usage.modelGroups");
+			if (!key || Object.hasOwn(modelGroups, key) || !parsed.ok || !parsed.value.length || parsed.value.some(id => !id.trim())) {
+				return { ok: false, error: "usage.modelGroups must map distinct group labels to non-empty model ID lists" };
+			}
+			modelGroups[key] = [...new Set(parsed.value.map(id => id.trim()))];
+		}
+	}
+	return {
+		ok: true,
+		value: {
+			...source, enabled: raw.enabled, onDemandOnly: true,
+			showIndicator: raw.showIndicator !== false,
+			cacheTtlMs: ttl.value, timeoutMs: timeout.value, modelGroups,
+		},
+	};
 }
 
 function parseRuntimeConfig(
@@ -346,6 +405,12 @@ export function parseServerConfigPartial(
 		}
 		out.name = raw.name;
 	}
+	if (raw.modelNamePrefix !== undefined) {
+		if (typeof raw.modelNamePrefix !== "string" || /[\p{Cc}\u2028\u2029]/u.test(raw.modelNamePrefix)) {
+			return { ok: false, error: "modelNamePrefix must be a single-line string without control characters" };
+		}
+		out.modelNamePrefix = raw.modelNamePrefix.trim();
+	}
 	if (raw.enabled !== undefined) {
 		if (typeof raw.enabled !== "boolean") return { ok: false, error: "enabled must be a boolean" };
 		out.enabled = raw.enabled;
@@ -474,6 +539,11 @@ export function parseServerConfigPartial(
 			return { ok: false, error: "mcpToolMeta must be an object" };
 		}
 		out.mcpToolMeta = structuredClone(raw.mcpToolMeta);
+	}
+	if (raw.usage !== undefined) {
+		const parsed = parseUsageConfig(raw.usage);
+		if (!parsed.ok) return parsed;
+		out.usage = parsed.value;
 	}
 	if (raw.runtime !== undefined) {
 		const parsed = parseRuntimeConfig(raw.runtime, "runtime");

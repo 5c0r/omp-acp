@@ -266,6 +266,7 @@ declare module "node:http" {
 }
 
 declare module "bun:test" {
+	export function setSystemTime(time?: number | Date): void;
 	export function describe(name: string, fn: () => void): void;
 	export function test(name: string, fn: () => void | Promise<void>, timeout?: number): void;
 	export function it(name: string, fn: () => void | Promise<void>, timeout?: number): void;
@@ -318,6 +319,35 @@ declare module "bun:test" {
 declare module "@oh-my-pi/pi-ai" {
 	export type Api = string;
 	export type Provider = string;
+	export interface UsageLimit {
+		id: string;
+		label: string;
+		scope: { provider: Provider; tier?: string; modelId?: string; windowId?: string; sharedGroup?: string; shared?: boolean };
+		window?: { id: string; label: string; durationMs?: number; resetsAt?: number };
+		amount: {
+			unit: "percent";
+			limit: number;
+			used: number;
+			remaining: number;
+			usedFraction: number;
+			remainingFraction: number;
+		};
+		status?: "ok" | "warning" | "exhausted" | "unknown";
+	}
+	export interface UsageReport {
+		provider: Provider;
+		fetchedAt: number;
+		limits: UsageLimit[];
+	}
+	export interface UsageProvider {
+		id: Provider;
+		cacheVersion?: number;
+		onDemandOnly?: boolean;
+		minRefreshIntervalMs?: number;
+		retainLastGoodOnFailure?: boolean;
+		validatesCredentials?: boolean;
+		fetchUsage(params: { provider: Provider; signal?: AbortSignal }): Promise<UsageReport | null>;
+	}
 	export type StandardEffort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 	export type Effort = StandardEffort | "persistent";
 	export type ThinkingControlMode =
@@ -595,6 +625,7 @@ declare module "@oh-my-pi/pi-coding-agent" {
 		OAuthLoginCallbacks,
 		SimpleStreamOptions,
 		ThinkingConfig,
+		UsageProvider,
 	} from "@oh-my-pi/pi-ai";
 
 	export interface ProviderModelConfig {
@@ -618,6 +649,7 @@ declare module "@oh-my-pi/pi-coding-agent" {
 		headers?: Record<string, string>;
 		authHeader?: boolean;
 		models?: ProviderModelConfig[];
+		usage?: UsageProvider;
 		oauth?: {
 			name: string;
 			login(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials | string>;
@@ -632,6 +664,7 @@ declare module "@oh-my-pi/pi-coding-agent" {
 		select(title: string, options: string[]): Promise<string | undefined>;
 		getEditorText(): string;
 		setEditorText(text: string): void;
+		setStatus(key: string, text: string | undefined): void;
 		notify(message: string, level?: "info" | "warning" | "error"): void;
 	}
 
@@ -653,7 +686,10 @@ declare module "@oh-my-pi/pi-coding-agent" {
 	export interface ExtensionCommandContext extends ExtensionContext { }
 
 	export interface ExtensionAPI {
-		on(event: "session_shutdown", handler: () => void | Promise<void>): void;
+		on(
+			event: "session_start" | "session_switch" | "session_shutdown",
+			handler: (event: unknown, ctx: ExtensionContext) => void | Promise<void>,
+		): void;
 		registerCommand(
 			name: string,
 			options: {

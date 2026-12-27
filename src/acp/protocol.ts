@@ -173,6 +173,8 @@ export interface NewSessionResponse {
 	modes?: SessionModeState;
 	models?: SessionModelState;
 	configOptions?: SessionConfigOption[];
+	/** Some servers send the initial slash-command list here rather than in a notification. */
+	availableCommands?: { name: string }[] | null;
 }
 
 export interface LoadSessionRequest {

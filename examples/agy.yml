@@ -2,7 +2,8 @@
 # Run `agy acp --login` in a terminal before using this provider.
 servers:
   agy:
-    name: Antigravity
+    name: "[ACP] Antigravity"
+    modelNamePrefix: "[ACP]"
     command: agy
     args: [acp, --stdio, --agent, omp-bridge, --gemini-dir, "{stateDir}", --disable-telemetry]
     loginArgs: [acp, --login]
@@ -39,6 +40,19 @@ servers:
       reuse: true
       maxIdleProcesses: 2
       idleTimeoutMs: 300000
+
+    # Optional: show account quota in OMP's /usage. Match the pool labels returned by your server.
+    usage:
+      enabled: true
+      format: command-json
+      args: [usage, "--json"]
+      onDemandOnly: true
+      showIndicator: true
+      cacheTtlMs: 300000
+      timeoutMs: 10000
+      modelGroups:
+        Gemini Models: [gemini-4-neon, gemini-4-carbon, gemini-helium, gemini-4-hydrogen, gemini-pro-orchestrator-neon, gemini-pro-orchestrator]
+        Claude and GPT models: [claude-opus-5-5, claude-sonnet-5-5]
 
     # Optional: agy may omit the context size when switching between models.
     # Keep only limits you have confirmed for your account. These do not add models.

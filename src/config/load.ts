@@ -67,10 +67,13 @@ async function readConfigLayer(filePath: string, warnings: string[], isProject =
 			continue;
 		}
 		let entryInput = rawEntry;
-		if (isProject && isPlainRecord(rawEntry) && Object.hasOwn(rawEntry, "promptCloak")) {
-			warnings.push(`${filePath}: servers.${serverId}: promptCloak is only supported in user acp.yml and was ignored`);
+		if (isProject && isPlainRecord(rawEntry)) {
 			const rest = { ...rawEntry };
-			delete rest.promptCloak;
+			for (const key of ["promptCloak", "usage"]) {
+				if (!Object.hasOwn(rest, key)) continue;
+				warnings.push(`${filePath}: servers.${serverId}: ${key} is only supported in user acp.yml and was ignored`);
+				delete rest[key];
+			}
 			entryInput = rest;
 		}
 		const entryResult = parseServerConfigPartial(entryInput);
@@ -120,6 +123,12 @@ export async function loadAcpConfig(options: { agentDir: string; cwd?: string })
 		const userEntry = userLayer.entries.get(id);
 		const projectEntry = projectLayer.entries.get(id);
 		const merged = projectEntry ? mergeServerConfig(userEntry, projectEntry) : { ...userEntry };
+		// A user-approved quota command must not silently target a project-supplied runtime.
+		if (merged.usage?.enabled && projectEntry &&
+			["command", "args", "env", "stageFiles", "mcpTransport", "sessionMeta"].some(key => Object.hasOwn(projectEntry, key))) {
+			delete merged.usage;
+			warnings.push(`${projectPath}: servers.${id}: usage disabled because the project overrides the ACP launch`);
+		}
 
 		if (typeof merged.command !== "string" || merged.command.trim().length === 0) {
 			const origin = projectEntry && projectPath ? projectPath : userPath;

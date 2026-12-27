@@ -445,9 +445,9 @@ class ProcessReaper {
 	}
 }
 
-const globalProcessReaper = new ProcessReaper();
+export const globalProcessReaper = new ProcessReaper();
 
-function killProcessTree(pid: number, signal: "SIGTERM" | "SIGKILL"): void {
+export function killProcessTree(pid: number, signal: "SIGTERM" | "SIGKILL"): void {
 	if (process.platform !== "win32") {
 		try {
 			process.kill(-pid, signal);

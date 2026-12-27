@@ -148,6 +148,7 @@ process.stdin.on("data", chunk => {
 					id: msg.id,
 					result: {
 						sessionId: activeSessionId,
+						...(current.availableCommands ? { availableCommands: current.availableCommands } : {}),
 						...(current.configOptions ? { configOptions: current.configOptions } : {}),
 						...(current.models ? { models: current.models } : {}),
 					},
@@ -195,11 +196,15 @@ process.stdin.on("data", chunk => {
 			}
 		} else if (msg.method === "session/prompt") {
 			if (current.promptReplyText !== undefined) {
-				sendUpdate(msg.params?.sessionId ?? activeSessionId, {
-					sessionUpdate: "agent_message_chunk",
-					content: { type: "text", text: String(current.promptReplyText) },
-				});
-				send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+				const id = msg.params?.sessionId ?? activeSessionId;
+				if (current.promptUpdates) scheduleUsage(id, current.promptUpdates);
+				scheduleReply(() => {
+					sendUpdate(id, {
+						sessionUpdate: "agent_message_chunk",
+						content: { type: "text", text: String(current.promptReplyText) },
+					});
+					send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: current.promptStopReason ?? "end_turn" } });
+				}, current.promptDelayMs ?? 0);
 				continue;
 			}
 			recordEvent({ event: "unexpected_prompt", params: msg.params });

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -69,7 +69,7 @@ function createFakePi() {
 	const providers = new Map<string, ProviderConfig>();
 	const unregistered: string[] = [];
 	const commands = new Map<string, Parameters<ExtensionAPI["registerCommand"]>[1]>();
-	const shutdownHandlers: Array<() => void | Promise<void>> = [];
+	const listeners = new Map<string, Parameters<ExtensionAPI["on"]>[1]>();
 
 	const pi: ExtensionAPI = {
 		registerProvider(name, config) {
@@ -82,16 +82,17 @@ function createFakePi() {
 		registerCommand(name, options) {
 			commands.set(name, options);
 		},
-		on(_event, handler) {
-			shutdownHandlers.push(handler);
+		on(event, handler) {
+			listeners.set(event, handler);
 		},
 	};
 
-	return { pi, providers, unregistered, commands, shutdownHandlers };
+	return { pi, providers, unregistered, commands, listeners };
 }
 
 function createFakeContext(cwd: string) {
 	const notifications: Array<{ message: string; level?: string }> = [];
+	const statuses = new Map<string, string>();
 	let refreshCalls = 0;
 
 	const ctx: ExtensionCommandContext = {
@@ -103,6 +104,10 @@ function createFakeContext(cwd: string) {
 			async select() { return undefined; },
 			getEditorText() { return ""; },
 			setEditorText() { throw new Error("Unexpected editor change"); },
+			setStatus(key, text) {
+				if (text === undefined) statuses.delete(key);
+				else statuses.set(key, text);
+			},
 			notify(message, level) {
 				notifications.push({ message, level });
 			},
@@ -117,12 +122,13 @@ function createFakeContext(cwd: string) {
 		},
 	};
 
-	return { ctx, notifications, getRefreshCalls: () => refreshCalls };
+	return { ctx, notifications, statuses, getRefreshCalls: () => refreshCalls };
 }
 
 interface JsonLogEntry {
 	event: string;
 	method?: string;
+	params?: { cwd?: string; mcpServers?: unknown[]; prompt?: unknown[]; _meta?: unknown };
 	pid?: number;
 	code?: number;
 	t?: number;
@@ -228,13 +234,420 @@ function createManager(): AcpProviderManager {
 	);
 }
 
+describe("native ACP usage", () => {
+	const command = (name = "usage") => ({
+		rawUpdate: { sessionUpdate: "available_commands_update", availableCommands: [{ name, description: "Account limits" }] },
+	});
+	const quota = [
+		"### Session Usage", "Context: 950/1000", "### Quota Limits",
+		"- **Pool A**", "  - **Five hour limit:** 80% remaining (resets Feb 29, 2032, 09:30 UTC)",
+		"  - **Weekly limit:** 35% remaining", "- **Pool B**", "  - **Five hour limit:** 60% remaining",
+		"  - **Weekly limit:** 0% remaining (resets Mar 1, 2032, 10:00 UTC)",
+		"### Other", "- **Not a quota**", "  - **Weekly limit:** 90% remaining",
+	].join("\r\n");
+
+	async function setup(scenario: Record<string, unknown> = {}, options: Record<string, unknown> = {}) {
+		const log = path.join(tmpRoot, "quota-events.jsonl");
+		const lifecycle = path.join(tmpRoot, "quota-lifecycle.jsonl");
+		const config = usageServerConfig({
+			eventLogPath: log, lifecycleLogPath: lifecycle, exitOnStdinEnd: true,
+			initialUsage: [command()], promptReplyText: quota, ...scenario,
+		}, {
+			usage: { enabled: true, ...options },
+			sessionMeta: { prompt: "must-not-be-sent: {systemPrompt}" },
+		});
+		await writeAcpConfig({ demo: config, disabled: { command: "unused", usage: { enabled: false } } });
+		const manager = createManager();
+		const fake = createFakePi();
+		await manager.initialize(fake.pi, projectDir);
+		const usage = fake.providers.get("demo")?.usage;
+		expect(usage).toBeDefined();
+		const events = () => readJsonLines(log);
+		const fetch = (signal?: AbortSignal) => usage!.fetchUsage({ provider: "demo", signal });
+		return { manager, fake, config, usage: usage!, fetch, events, lifecycle };
+	}
+
+	test("shows idle, checking, distinct windows and cleanup in the status bar without polling", async () => {
+		const s = await setup({}, { modelGroups: { "Pool A": ["fast", "pro"], "Pool B": ["other"] } });
+		const { ctx, statuses, notifications } = createFakeContext(projectDir);
+		await s.fake.listeners.get("session_start")?.({}, ctx);
+		const line = () => statuses.get("omp-acp.usage.demo");
+		expect(line()).toContain("/acp usage demo");
+		expect(await s.events()).toEqual([]);
+		const pending = s.fetch();
+		expect(line()).toContain("checking");
+		await pending;
+		expect(line()).toContain("Pool A");
+		expect(line()).toContain("5h 80%");
+		expect(line()).toContain("7d 0%");
+		expect(line()?.split("Pool A")).toHaveLength(2);
+		expect(line()).toContain("left");
+		const acp = s.fake.commands.get("acp")!;
+		expect(acp.getArgumentCompletions?.("usage ")?.map(item => item.value)).toEqual(["usage demo "]);
+		await acp.handler("usage", ctx);
+		expect(notifications.at(-1)?.message).toContain("2032-02-29");
+		expect((await s.events()).filter(e => e.method === "session/prompt")).toHaveLength(1);
+		await s.fake.listeners.get("session_shutdown")?.({}, ctx);
+		expect(statuses.size).toBe(0);
+	});
+
+	test("reports an unavailable or unfamiliar quota reply without leaking raw output", async () => {
+		for (const [reply, reason] of [
+			["No account quota summary is available for this account.", "no account quota"],
+			["Some unknown format with private-account-data", "unrecognized"],
+			["", "empty reply"],
+		]) {
+			const s = await setup({ promptReplyText: reply });
+			const { ctx, statuses, notifications } = createFakeContext(projectDir);
+			await s.fake.listeners.get("session_start")?.({}, ctx);
+			await s.fake.commands.get("acp")!.handler("usage demo", ctx);
+			expect(notifications.at(-1)?.level).toBe("warning");
+			expect(notifications.at(-1)?.message).toContain(reason);
+			expect(s.manager.formatStatus()).toContain(reason);
+			expect(statuses.get("omp-acp.usage.demo")).toContain(reason);
+			expect(JSON.stringify([notifications, [...statuses], s.manager.formatStatus()])).not.toContain("private-account-data");
+			await s.manager.closeAll();
+		}
+	});
+
+	test("allows hiding the indicator and never probes disabled or unknown targets", async () => {
+		const s = await setup({}, { showIndicator: false });
+		const { ctx, statuses, notifications } = createFakeContext(projectDir);
+		await s.fake.listeners.get("session_start")?.({}, ctx);
+		const acp = s.fake.commands.get("acp")!;
+		for (const id of ["disabled", "missing"]) {
+			await acp.handler(`usage ${id}`, ctx);
+			expect(notifications.at(-1)?.level).toBe("warning");
+		}
+		expect(await s.events()).toEqual([]);
+		await acp.handler("usage demo", ctx);
+		expect(notifications.at(-1)?.message).toContain("Pool A");
+		expect(statuses.size).toBe(0);
+		await s.manager.closeAll();
+	});
+
+	test("reads the 11-line ACP Quota layout without counting context as an account limit", async () => {
+		const s = await setup({
+			promptReplyText: [
+				"### Session", "- Context: 0 / 1048576 tokens (0%)", "- Tokens: 0", "",
+				"### Quota", "- **Pool A**", "  - Weekly Limit Remaining: 99% (resets 2032-01-21 14:09 EET)",
+				"  - Five Hour Limit Remaining: 100% (resets 2032-01-19 20:16 EET)",
+				"- **Pool B**", "  - Weekly Limit Remaining: 59% (resets 2032-01-26 08:46 EET)",
+				"  - Five Hour Limit Remaining: 38% (resets 2032-01-19 19:16 EET)",
+			].join("\n")
+		});
+		try {
+			const report = await s.fetch();
+			expect(report?.limits.map(l => [l.scope.tier, l.window?.id, l.amount.remaining])).toEqual([
+				["Pool A", "7d", 99], ["Pool A", "5h", 100], ["Pool B", "7d", 59], ["Pool B", "5h", 38],
+			]);
+			expect(report?.limits[0].window?.resetsAt).toBe(Date.UTC(2032, 0, 21, 12, 9));
+		} finally {
+			await s.manager.closeAll();
+		}
+	});
+
+	test("uses one quota JSON command, not the ACP launch or a model prompt, for the dashboard and indicator", async () => {
+		const fixture = fileURLToPath(new URL("./fixtures/quota-command.mjs", import.meta.url));
+		const s = await setup({
+			quotaJson: {
+				status: "SUCCESS", num_turns: 0, response: "private-account-data", usage: { total_tokens: 0 },
+				command: {
+					name: "usage", data: {
+						groups: [
+							{
+								name: "Pool A", buckets: [
+									{ window: "weekly", remaining_fraction: 0.9900007247924805, reset_time: "2032-01-21T12:09:34Z" },
+									{ window: "5h", remaining_fraction: 1, reset_time: "2032-01-19T20:16:55.100+02:00" },
+								]
+							},
+							{
+								name: "Pool B", buckets: [
+									{ window: "weekly", remaining_fraction: 0 },
+									{ window: "5h", remaining_fraction: 0.3857608735561371 },
+								]
+							},
+						]
+					}
+				},
+			}
+		}, {
+			format: "command-json", args: ["run", fixture, "usage", "--json"],
+			modelGroups: { "Pool A": ["fast", "pro"], "Pool B": ["other"] },
+		});
+		try {
+			const { ctx, statuses, notifications } = createFakeContext(projectDir);
+			await s.fake.listeners.get("session_start")?.({}, ctx);
+			const [report] = await Promise.all([s.fetch(), s.fake.commands.get("acp")!.handler("usage demo", ctx)]);
+			expect(report?.limits).toHaveLength(6);
+			const first = report!.limits[0];
+			expect(first.amount.remainingFraction).toBe(0.9900007247924805);
+			expect(first.window?.resetsAt).toBe(Date.UTC(2032, 0, 21, 12, 9, 34));
+			expect(report!.limits[2].window?.resetsAt).toBe(Date.UTC(2032, 0, 19, 18, 16, 55, 100));
+			expect(report!.limits[4]).toMatchObject({ scope: { tier: "Pool B", modelId: "other" }, status: "exhausted" });
+			expect(statuses.get("omp-acp.usage.demo")).toContain("5h 38.6%");
+			expect(notifications.at(-1)?.message).toContain("7d 99%");
+			expect(JSON.stringify([report, notifications])).not.toContain("private-account-data");
+			expect(await s.fetch()).toEqual(report);
+			const events = await s.events();
+			expect(events.map(e => e.event)).toEqual(["usage-json"]);
+			expect(events[0].params?.cwd).not.toBe(projectDir);
+			await expect(fs.stat(events[0].params!.cwd!)).rejects.toThrow();
+		} finally {
+			await s.manager.closeAll();
+		}
+	});
+
+	test("fails closed on invalid command JSON, nonzero exits, oversized output and cancellation without a second probe", async () => {
+		const fixture = fileURLToPath(new URL("./fixtures/quota-command.mjs", import.meta.url));
+		for (const mode of ["malformed", "failed", "oversized", "hang"]) {
+			const s = await setup({ mode }, { format: "command-json", args: ["run", fixture, "usage", "--json"] });
+			const pending = s.fetch();
+			if (mode === "hang") {
+				await waitFor(async () => (await s.events()).length === 4);
+				await s.manager.closeAll();
+			}
+			expect(await pending).toBeNull();
+			expect(s.manager.formatStatus()).not.toContain("private-account-data");
+			await s.manager.closeAll();
+		}
+		const events = await readJsonLines(path.join(tmpRoot, "quota-events.jsonl"));
+		expect(events.map(e => e.event)).toEqual(Array(4).fill("usage-json"));
+	});
+
+	test("one isolated prompt feeds cached, model-scoped dashboard windows without mixing exhausted pools", async () => {
+		const s = await setup({
+			initialUsageBeforeResponse: true, initialUsage: [{ used: 950, size: 1000 }, command()],
+			promptUpdates: [
+				{ sessionId: "foreign", rawUpdate: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: quota } } },
+				{ rawUpdate: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: quota.slice(0, 60) } } },
+			],
+			promptReplyText: quota.slice(60),
+		}, { modelGroups: { "Pool A": ["fast", "pro"], "Pool B": ["other"] } });
+		try {
+			expect(s.fake.providers.get("disabled")?.usage).toBeUndefined();
+			expect(s.usage).toMatchObject({ id: "demo", onDemandOnly: true, retainLastGoodOnFailure: false });
+			expect(await s.events()).toEqual([]);
+			const [first, second] = await Promise.all([s.fetch(), s.fetch()]);
+			expect(first?.provider).toBe("demo");
+			expect(second).toEqual(first);
+			expect(await s.fetch()).toEqual(first);
+			const limits = first!.limits;
+			expect(limits).toHaveLength(6);
+			const short = limits.find(l => l.scope.modelId === "fast" && l.window?.id === "5h")!;
+			expect(short).toMatchObject({
+				scope: { provider: "demo", tier: "Pool A", windowId: "5h" },
+				amount: { unit: "percent", used: 20, remaining: 80, usedFraction: 0.2, remainingFraction: 0.8 },
+				window: { durationMs: 18000000, resetsAt: Date.UTC(2032, 1, 29, 9, 30) },
+			});
+			const weekly = limits.find(l => l.scope.modelId === "other" && l.window?.id === "7d")!;
+			expect(weekly).toMatchObject({ status: "exhausted", scope: { tier: "Pool B" }, window: { durationMs: 604800000 } });
+			expect(limits.filter(l => l.scope.tier === "Pool A").every(l => l.status === "ok")).toBe(true);
+			expect(new Set(limits.map(l => l.scope.sharedGroup)).size).toBe(4);
+			expect(new Set(limits.map(l => l.id)).size).toBe(6);
+			expect(limits.some(l => l.scope.shared === true)).toBe(false);
+			expect(JSON.stringify(first)).not.toContain("Context:");
+			const rpc = (await s.events()).filter(e => e.event === "rpc");
+			expect(rpc.map(e => e.method)).toEqual(["initialize", "session/new", "session/prompt", "session/close"]);
+			expect(rpc[1].params?.mcpServers).toEqual([]);
+			expect(rpc[1].params?._meta).toBeUndefined();
+			expect(rpc[2].params?.prompt).toEqual([{ type: "text", text: "/usage" }]);
+			const cwd = rpc[1].params!.cwd!;
+			expect(cwd).not.toBe(projectDir);
+			await expect(fs.stat(cwd)).rejects.toThrow();
+			expect((await readJsonLines(s.lifecycle)).some(e => e.event === "exit")).toBe(true);
+		} finally {
+			await s.manager.closeAll();
+		}
+	});
+
+	test("waits for the advertised command and lets a cancelled waiter leave without disrupting a peer", async () => {
+		const s = await setup({ initialUsage: [{ ...command("balance"), delayMs: 50 }] }, { command: "/balance" });
+		const cancel = new AbortController();
+		const first = s.fetch(cancel.signal);
+		const second = s.fetch();
+		cancel.abort();
+		expect(await first).toBeNull();
+		expect((await second)?.limits).toHaveLength(4);
+		expect((await s.events()).filter(e => e.method === "session/prompt").map(e => e.params?.prompt))
+			.toEqual([[{ type: "text", text: "/balance" }]]);
+		await s.manager.closeAll();
+	});
+
+	test("accepts an inline session command but never a different provider or pre-cancelled request", async () => {
+		const s = await setup({
+			initialUsage: [], availableCommands: [{ name: "usage", description: "Account limits" }],
+		}, { timeoutMs: 1000 });
+		const abort = new AbortController();
+		abort.abort();
+		expect(await s.fetch(abort.signal)).toBeNull();
+		expect(await s.usage.fetchUsage({ provider: "unrelated" })).toBeNull();
+		expect(await s.events()).toEqual([]);
+		expect(s.manager.formatStatus()).toContain("not checked");
+		expect((await s.fetch())?.limits).toHaveLength(4);
+		await s.manager.closeAll();
+	});
+
+	test("does not prompt for missing, foreign, or revoked command advertisements", async () => {
+		for (const initialUsage of [
+			[{ used: 99, size: 100 }],
+			[{ ...command(), sessionId: "another" }, command("other")],
+			[command(), command("other")],
+		]) {
+			const s = await setup({ initialUsage, initialUsageBeforeResponse: true }, { timeoutMs: 300 });
+			expect(await s.fetch()).toBeNull();
+			expect((await s.events()).some(e => e.method === "session/prompt")).toBe(false);
+			await s.manager.closeAll();
+		}
+	});
+
+	test("never reports unlimited or exhausted from missing, malformed, context-only or interrupted output", async () => {
+		for (const reply of [
+			{ promptReplyText: "### Session Usage\n### Quota Limits\nNo quota information" },
+			{ promptReplyText: "Context: 1000 / 1000" },
+			{ promptReplyText: "### Quota Limits\n- **Pool**\n  - **Weekly limit:** 120% remaining" },
+			{ promptReplyText: quota.replace("Feb 29, 2032", "Feb 30, 2032") },
+			{ promptUpdates: [{ rawUpdate: { sessionUpdate: "tool_call", toolCallId: "unexpected" } }] },
+			{ promptReplyText: quota.repeat(2) },
+			{ promptStopReason: "cancelled" },
+		]) {
+			const s = await setup(reply);
+			expect(await s.fetch()).toBeNull();
+			await s.manager.closeAll();
+		}
+	});
+
+	test("expires a cached report and clears a failed refresh instead of returning stale limits", async () => {
+		const overridePath = path.join(tmpRoot, "change.json");
+		const s = await setup({ overridePath });
+		try {
+			const initial = await s.fetch();
+			expect(initial?.limits).toHaveLength(4);
+			await fs.writeFile(overridePath, JSON.stringify({ promptReplyText: "no data" }));
+			setSystemTime(initial!.fetchedAt + 300001);
+			expect(await s.fetch()).toBeNull();
+			expect((await s.events()).filter(e => e.method === "session/prompt")).toHaveLength(2);
+		} finally {
+			setSystemTime();
+			await s.manager.closeAll();
+		}
+	});
+
+	test("refreshes the quota reader after a local fixture login without losing its registration", async () => {
+		const overridePath = path.join(tmpRoot, "login.json");
+		const s = await setup({ overridePath });
+		try {
+			expect((await s.fetch())?.limits[0].amount.remaining).toBe(80);
+			const version = s.usage.cacheVersion;
+			await fs.writeFile(overridePath, JSON.stringify({ promptReplyText: quota.replace("80%", "9%") }));
+			await s.manager.login("demo", { onAuth() { }, onPrompt: async () => "" });
+			expect(s.usage.cacheVersion).not.toBe(version);
+			const newReport = await s.fetch();
+			expect(newReport?.limits[0]).toMatchObject({ status: "warning", amount: { remaining: 9 } });
+		} finally {
+			await s.manager.closeAll();
+		}
+	});
+
+	test("changing the launch during a quota request drains the old process and discards its report", async () => {
+		const s = await setup({ promptDelayMs: 30000 });
+		const request = s.fetch();
+		await waitFor(async () => (await s.events()).some(e => e.method === "session/prompt"));
+		await writeAcpConfig({
+			demo: usageServerConfig({
+				initialUsage: [command()], promptReplyText: quota.replace("80%", "90%"),
+			}, { usage: { enabled: true } })
+		});
+		await s.manager.reload(projectDir);
+		expect(await request).toBeNull();
+		expect(await s.fetch()).toBeNull();
+		expect((await readJsonLines(s.lifecycle)).some(e => e.event === "exit")).toBe(true);
+		const replacement = s.fake.providers.get("demo")?.usage!;
+		expect((await replacement.fetchUsage({ provider: "demo" }))?.limits[0].amount.remaining).toBe(90);
+		await s.manager.closeAll();
+	});
+
+	test("disabling usage removes the hook, retires old callbacks and keeps inference registered", async () => {
+		const s = await setup();
+		expect((await s.fetch())?.limits).toHaveLength(4);
+		await writeAcpConfig({ demo: { ...s.config, usage: { enabled: false } } });
+		const { ctx, statuses } = createFakeContext(projectDir);
+		await s.fake.listeners.get("session_start")?.({}, ctx);
+		expect(statuses.size).toBe(1);
+		await s.manager.reload(projectDir);
+		expect(s.fake.unregistered).toContain("demo");
+		expect(statuses.size).toBe(0);
+		expect(s.fake.providers.get("demo")?.usage).toBeUndefined();
+		expect(s.fake.providers.get("demo")?.streamSimple).toBeDefined();
+		expect(await s.fetch()).toBeNull();
+		await s.manager.closeAll();
+	});
+
+	test("shutdown aborts a pending quota command, drains its child and forbids later probes", async () => {
+		const s = await setup({ promptDelayMs: 30000 });
+		const request = s.fetch();
+		await waitFor(async () => (await s.events()).some(e => e.method === "session/prompt"));
+		await s.manager.closeAll();
+		expect((await readJsonLines(s.lifecycle)).some(e => e.event === "exit")).toBe(true);
+		expect(await request).toBeNull();
+		expect(await s.fetch()).toBeNull();
+		expect((await s.events()).filter(e => e.method === "initialize")).toHaveLength(1);
+	});
+});
+
+describe("ACP display labels", () => {
+	test("labels static and discovered models once without changing routing IDs", async () => {
+		const server = usageServerConfig({ configOptions: modelOption(["fast", "pro"]) }, {
+			name: "[ACP] Example",
+			modelNamePrefix: "[ACP]",
+			models: [{ id: "local", name: "[ACP] Local" }],
+			modelOverrides: { pro: { name: "Pro Model" } },
+		});
+		await writeAcpConfig({ demo: server });
+		const manager = createManager();
+		const fake = createFakePi();
+		await manager.initialize(fake.pi, projectDir);
+		try {
+			const provider = fake.providers.get("demo")!;
+			expect(provider.baseUrl).toBe("acp://demo");
+			expect(provider.oauth?.name).toBe("[ACP] Example");
+			expect(provider.models?.[0].name).toBe("[ACP] Local");
+			const models = await provider.fetchDynamicModels!(undefined);
+			expect(models.map(m => [m.id, m.name])).toEqual([
+				["fast", "[ACP] fast"], ["pro", "[ACP] Pro Model"], ["local", "[ACP] Local"],
+			]);
+			expect(manager.formatStatus()).toContain("[ACP] Example");
+
+			await writeAcpConfig({ demo: { ...server, modelNamePrefix: "" } });
+			await manager.reload(projectDir);
+			const refreshed = await fake.providers.get("demo")!.fetchDynamicModels!(undefined);
+			expect(refreshed.map(m => m.name)).toEqual(["fast", "Pro Model", "[ACP] Local"]);
+		} finally {
+			await manager.closeAll();
+		}
+	});
+
+	test("applies a custom prefix to static fallback names and keeps unconfigured models unchanged", async () => {
+		const models = [{ id: "example", name: "Example" }];
+		await writeAcpConfig({
+			one: { command: "unused", modelNamePrefix: "  [Local]  ", models },
+			two: { command: "unused", models },
+		});
+		const fake = createFakePi();
+		await createManager().initialize(fake.pi, projectDir);
+		expect(fake.providers.get("one")?.models?.[0].name).toBe("[Local] Example");
+		expect(fake.providers.get("two")?.models?.[0].name).toBe("Example");
+		expect(fake.providers.get("two")?.oauth?.name).toBe("two (ACP)");
+	});
+});
+
 describe("/acp argument completions", () => {
-	test("offers the four actions, filters prefixes and leaves new IDs to the user", async () => {
+	test("offers the ACP actions, filters prefixes and leaves new IDs to the user", async () => {
 		const fake = createFakePi();
 		await createManager().initialize(fake.pi, projectDir);
 		const complete = fake.commands.get("acp")!.getArgumentCompletions;
 		const options = complete?.("");
-		expect(options?.map(item => item.label)).toEqual(["status", "add", "reload", "doctor"]);
+		expect(options?.map(item => item.label)).toEqual(["status", "add", "reload", "doctor", "usage"]);
 		expect(options?.every(item => item.description && item.value === `${item.label} `)).toBe(true);
 		expect(complete?.("Do")?.map(item => item.value)).toEqual(["doctor "]);
 		expect(complete?.("ad")?.[0].hint).toBe("d [id]");
@@ -475,7 +888,7 @@ servers:
 		expect(res.provider).toBe("beta");
 
 		// Shutdown closes every tracked host cleanly
-		for (const fn of fakePi.shutdownHandlers) await fn();
+		await fakePi.listeners.get("session_shutdown")!({}, fakeCtx.ctx);
 	});
 
 	test("handles CLI loginArgs URL extraction + non-zero failure, and ACP authenticate RPC", async () => {

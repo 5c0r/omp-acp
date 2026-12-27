@@ -13,9 +13,8 @@ import {
 	type SessionNotification,
 	type SessionUpdateUsage,
 } from "../acp/protocol";
-import { resolveLaunchSpec, resolveSessionMeta } from "../config/interpolate";
-import { isPlainRecord, resolveEffectiveTransportMode, usesMcpUrlPlaceholder } from "../config/schema";
-import { stageServerFiles } from "../config/stage";
+import { resolveSessionMeta } from "../config/interpolate";
+import { isPlainRecord } from "../config/schema";
 import type { AcpDiagnostics } from "../diagnostics";
 import { McpToolBridge } from "../mcp/bridge";
 import type {
@@ -26,6 +25,7 @@ import type {
 	EffortMapping,
 	ModelSelectorStrategy,
 } from "../types";
+import { prepareProbeLaunch } from "./probe";
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 30_000;
 const DEFAULT_CONTEXT_WINDOW = 200_000;
@@ -253,10 +253,14 @@ export function buildProviderModels(
 	}
 
 	const overrides = config.modelOverrides ?? {};
+	const prefix = config.modelNamePrefix;
 	return orderedIds.map(id => {
 		const row = byId.get(id)!;
 		const patch = overrides[id];
-		return patch ? applyModelPatch(row, patch) : row;
+		const model = patch ? applyModelPatch(row, patch) : row;
+		// Decorate the final display name only. The ACP selector and OMP routing use the original ID.
+		if (!prefix || model.name === prefix || model.name.startsWith(`${prefix} `)) return model;
+		return { ...model, name: `${prefix} ${model.name}` };
 	});
 }
 
@@ -475,7 +479,7 @@ export async function discoverAcpModels(
 	let timedOut = false;
 	let timer: NodeTimeout | undefined;
 	let probeDir: string | undefined;
-	let bridge: McpToolBridge | undefined;
+	const bridge = new McpToolBridge();
 	let client: AcpSubprocessClient | undefined;
 	let openedSessionId: string | undefined;
 
@@ -493,26 +497,7 @@ export async function discoverAcpModels(
 	try {
 		timeoutController.signal.throwIfAborted();
 		probeDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-acp-probe-"));
-		timeoutController.signal.throwIfAborted();
-		const transportMode = resolveEffectiveTransportMode(config);
-		if (transportMode === "tcp") {
-			bridge ??= new McpToolBridge();
-			await bridge.startTcp();
-			timeoutController.signal.throwIfAborted();
-		}
-		if (usesMcpUrlPlaceholder(config)) {
-			bridge ??= new McpToolBridge();
-			await bridge.startHttp();
-			timeoutController.signal.throwIfAborted();
-		}
-
-		const launch = resolveLaunchSpec(serverId, config, {
-			agentDir,
-			mcpPort: bridge?.tcpPort,
-			mcpUrl: bridge?.httpUrl,
-		});
-		await stageServerFiles(launch.stateDir, config.stageFiles);
-		timeoutController.signal.throwIfAborted();
+		const launch = await prepareProbeLaunch(serverId, config, agentDir, bridge, timeoutController.signal);
 
 		timer = setTimeout(() => {
 			if (!externalSignal?.aborted) {
@@ -629,9 +614,7 @@ export async function discoverAcpModels(
 		if (client) {
 			await client.close().catch(() => undefined);
 		}
-		if (bridge) {
-			await bridge.close().catch(() => undefined);
-		}
+		await bridge.close().catch(() => undefined);
 		if (probeDir) {
 			await fs.rm(probeDir, { recursive: true, force: true }).catch(() => undefined);
 		}

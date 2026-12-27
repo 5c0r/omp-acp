@@ -38,8 +38,22 @@ export interface PromptCloakConfig {
 	rules: readonly PromptCloakRule[];
 }
 
+export type AcpUsageSource =
+	| { format: "markdown-quota"; command: string }
+	| { format: "command-json"; args: string[] };
+
+export type AcpUsageConfig = AcpUsageSource & {
+	enabled: boolean;
+	onDemandOnly: true;
+	showIndicator: boolean;
+	cacheTtlMs: number;
+	timeoutMs: number;
+	modelGroups: Record<string, string[]>;
+};
+
 export interface AcpServerConfig {
 	name?: string;
+	modelNamePrefix?: string;
 	enabled?: boolean;
 	command: string;
 	args?: string[];
@@ -63,6 +77,7 @@ export interface AcpServerConfig {
 	liveToolUpdates?: boolean;
 	mcpToolMeta?: Record<string, unknown>;
 	runtime?: AcpRuntimeConfig;
+	usage?: AcpUsageConfig;
 	models?: AcpModelDefinition[];
 	modelOverrides?: Record<string, Partial<AcpModelDefinition>>;
 	promptCloak?: PromptCloakConfig;

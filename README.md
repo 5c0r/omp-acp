@@ -51,6 +51,7 @@ Type `/acp` followed by a space to see the available actions. Keep typing to fil
 | In OMP | What it does |
 | --- | --- |
 | `/acp status` | Shows configuration paths, missing binaries, active and idle processes, and the last discovery error. |
+| `/acp usage [id]` | Checks one quota-enabled ACP server. Shows remaining percentages and reset times, or explains why no report is available. |
 | `/acp add [id]` | Walks you through saving a new server in the active profile and asks when to load it. |
 | `/acp doctor` | Checks the bridge and probes model discovery for enabled servers. Add a server ID to check just one. It does not send a chat prompt. |
 | `/acp reload` | Rereads YAML, closes changed or disabled servers and refreshes the model catalog. |
@@ -78,6 +79,8 @@ The key under `servers` becomes the provider ID. Choose one that doesn't conflic
 servers:
   local:
     command: my-agent
+    name: "[ACP] Local"
+    modelNamePrefix: "[ACP]"
     args: [acp, --stdio]
     env:
       API_KEY: "${MY_AGENT_API_KEY}"
@@ -91,6 +94,16 @@ servers:
 
 The extension also reads `.omp/acp.yml` in the current working directory. Project settings override user settings by server ID, including the executable and arguments. Review that file before opening an unfamiliar checkout. `promptCloak` rules are accepted only in the user file.
 
+### Recognize ACP models
+
+`name` is the provider label for `/login` and `/acp status`. `modelNamePrefix` puts a short marker on model display names, including names from `modelOverrides`. For example, `[ACP] Gemini Helium` appears in the main status line and the session picker when they show model names. The selector stays `agy/gemini-helium`, so roles, credentials and concurrency limits keep using `agy`.
+
+Both settings are per server. Quote labels that start with `[` in YAML. Leave `modelNamePrefix` out to keep the original model names, or use `""` to clear an inherited prefix. After changing labels, run `/acp reload` and reselect the model if the current session still shows a cached name.
+
+Stock OMP 19.8.14 uses the provider ID for custom providers in the `/models` sidebar. It does not read the login label there. Views configured to show raw model IDs also keep their original text.
+
+If you build OMP from source, the [optional provider-label patch](patches/omp-19.8.14-provider-labels.patch) uses the registered login name for providers without a built-in catalog label in the `/models` sidebar, the session picker's provider list and model search. From a clean OMP `v19.8.14` checkout, run `git apply --check /path/to/omp-acp/patches/omp-19.8.14-provider-labels.patch`, then repeat without `--check` and rebuild OMP. Installing `omp-acp` never patches OMP.
+
 ### Models and tools
 
 - Discovery uses the server's model options and reads context capacity from `usage_update.size` when available. The fallback is 200,000 context tokens and 64,000 maximum output tokens. Use `modelOverrides` to correct a known model, or `models: [{ id: my-model }]` to add a model the server doesn't advertise. Adding an ID does not grant access to it.
@@ -98,6 +111,37 @@ The extension also reads `.omp/acp.yml` in the current working directory. Projec
 - `stageFiles` writes relative paths under `{stateDir}` (by default `~/.omp/agent/cache/omp-acp/<server-id>`). Edit the YAML, not the generated files. Use `{systemPrompt}` in `sessionMeta` only if the server supports that metadata.
 
 See [the configuration types](src/types.ts) for the full list of server and model settings.
+
+### Account quota in `/usage`
+
+OMP's native `/usage` dashboard can show five-hour and weekly account limits, grouped by model pool, with reset times when available. For Antigravity, merge this block into the existing `agy` entry in your **user** `acp.yml`. Replace any old `usage.command` and `usage.format` settings.
+
+```yaml
+servers:
+  agy:
+    usage:
+      enabled: true
+      format: command-json
+      args: [usage, "--json"]
+      onDemandOnly: true
+      showIndicator: true
+      cacheTtlMs: 300000
+      timeoutMs: 10000
+```
+
+`command-json` runs the configured executable with **only** `usage.args` and the server's environment. For this example that is [`agy usage --json`](https://antigravity.google/docs/cli/commands/usage/#checking-usage-from-your-shell), not an ACP prompt. The reader validates the `SUCCESS` response, zero turns, `command.name: usage` and `command.data.groups[].buckets[]`. It uses `window`, `remaining_fraction` and optional `reset_time` rather than the formatted text or session token counts. A failed JSON check never falls back to a model request.
+
+Restart OMP after updating the extension, or run `/acp reload` for configuration changes. Open `/usage` and look for the provider ID (`agy` on stock OMP). The dashboard shows **used** percentages, so 80% remaining appears as 20% used.
+
+For a single server, run `/acp usage agy`. Unlike OMP's `/usage`, this command checks only the named ACP server. Without an ID it uses the active provider if eligible, or the only quota-enabled server. It shares the same cache as the extension's native dashboard hook.
+
+The `ACP agy` status line shows **remaining** quota, not usage. It starts at `not checked`, changes to `checking quota…`, then shows each pool's five-hour and weekly percentages with the local check time. If the check fails, the line shows a reason instead of a blank or a guessed percentage. `/acp status` shows the last result without making a request. Expiry clears the figures without polling. Set `usage.showIndicator: false` to hide the line, or check `statusLine.showHookStatus` in OMP if all extension indicators are missing.
+
+For an ACP server that only offers a [non-inference `/usage` slash command](https://antigravity.google/docs/cli/commands/usage/#using-usage-in-acp-editors), omit `usage.args` and use `format: markdown-quota` with `command: /usage` (the defaults). This reader starts a temporary, tool-free ACP session and sends the command only when advertised. It recognizes `### Quota` and `### Quota Limits` percentage rows. Standard ACP `usage_update` reports context occupancy, **not** account quota.
+
+Both readers use a temporary working directory and share concurrent requests. By default, the extension caches successful results for five minutes and never polls on its own. OMP can request an on-demand report after a turn as well as when you open the dashboard. Invalid, missing or unsupported data yields no report, not an unlimited allowance.
+
+Optional `usage.modelGroups` maps group labels (case-insensitive) to exact model IDs, without the provider prefix. See the example for separate Gemini and Claude/GPT pools. Unmapped groups still get distinct dashboard rows. Project files cannot enable usage or redirect an enabled probe by overriding its launch settings. Remove `usage` or set `enabled: false` to turn it off.
 
 ### Subagents and rate limits
 
@@ -172,6 +216,7 @@ bun run typecheck  # requires tsc on PATH
 - [ackneal/pi-agy-bridge](https://github.com/ackneal/pi-agy-bridge) showed how to keep the host in charge of tool execution while an ACP turn waits for results. See its [turn handling](https://github.com/ackneal/pi-agy-bridge/blob/eebe610a75707744ee74b8cd59c31f83f76f75a7/src/extension/provider/turn.ts).
 - [oh-my-pi's Antigravity provider](https://github.com/can1357/oh-my-pi/tree/v19.8.10/packages/ai/src/providers/antigravity-cli) informed how we [hold tool calls between OMP steps](https://github.com/can1357/oh-my-pi/blob/v19.8.10/packages/ai/src/providers/antigravity-cli/host.ts). The generated agent profile adapts its [bridge template](https://github.com/can1357/oh-my-pi/blob/v19.8.10/packages/ai/src/providers/antigravity-cli/agent.md). OMP's [hashline instructions](https://github.com/can1357/oh-my-pi/blob/v19.8.10/packages/coding-agent/src/edit/hashline-compact.md) are the reference for the edit tool syntax.
 - [SenCha930511/omp-antigravity-acp-provider](https://github.com/SenCha930511/omp-antigravity-acp-provider), derived from [zacbemis/pi-antigravity-acp-provider](https://github.com/zacbemis/pi-antigravity-acp-provider), inspired the [worker pool](https://github.com/SenCha930511/omp-antigravity-acp-provider/blob/v0.5.1/extension/runtime-pool.ts), [prompt inactivity checks](https://github.com/SenCha930511/omp-antigravity-acp-provider/blob/v0.5.1/extension/runtime/acp/prompt-watchdog.ts) and [optional prompt rewriting](https://github.com/SenCha930511/omp-antigravity-acp-provider/blob/v0.5.1/extension/prompt-cloak.ts). [Issue #92](https://github.com/SenCha930511/omp-antigravity-acp-provider/issues/92) helped explain missing tool descriptions.
+- The same project's [isolated quota request](https://github.com/SenCha930511/omp-antigravity-acp-provider/blob/v0.5.1/extension/runtime/runtime.ts#L1173-L1247) and [usage report mapping](https://github.com/SenCha930511/omp-antigravity-acp-provider/blob/v0.5.1/extension/quota-usage.ts#L127-L186) informed the on-demand quota reader.
 - [T3 Code's ACP adapter](https://github.com/pingdotgg/t3code/blob/719a641eda87658a0775f12934f82979340f8ecf/apps/server/src/provider/acp/AntigravityAcpSupport.ts) and [cold-start report](https://github.com/pingdotgg/t3code/issues/44262) provided a comparison for process startup, authentication and MCP loading.
 
 ## License

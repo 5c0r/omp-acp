@@ -57,6 +57,69 @@ describe("acp.yml config loading and merging", () => {
 		expect(defaultAcpYaml()).toContain("hermes-acp");
 	});
 
+	test("model name prefixes must be single-line strings and can be cleared per project", async () => {
+		for (const bad of [false, 0, null, [], "one\ntwo", "\u001b[31mred"]) {
+			const parsed = parseServerConfigPartial({ command: "demo", modelNamePrefix: bad });
+			expect(parsed.ok).toBe(false);
+		}
+		await fs.writeFile(path.join(tmpRoot, "acp.yml"), 'servers:\n  demo:\n    command: demo\n    modelNamePrefix: "[Local]"\n');
+		await fs.mkdir(path.join(tmpRoot, ".omp"));
+		await fs.writeFile(path.join(tmpRoot, ".omp/acp.yml"), 'servers:\n  demo:\n    modelNamePrefix: ""\n');
+		const user = await loadAcpConfig({ agentDir: tmpRoot });
+		expect(user.servers.get("demo")?.modelNamePrefix).toBe("[Local]");
+		const project = await loadAcpConfig({ agentDir: tmpRoot, cwd: tmpRoot });
+		expect(project.servers.get("demo")?.modelNamePrefix).toBe("");
+	});
+
+	test("usage is opt-in and accepts only bare commands and bounded quota settings", () => {
+		for (const usage of [
+			"yes", {}, { enabled: "yes" }, { enabled: true, command: "/usage with args" },
+			{ enabled: true, command: "/usage\n" }, { enabled: true, format: "unknown" },
+			{ enabled: true, timeoutMs: 0 }, { enabled: true, cacheTtlMs: -1 }, { enabled: true, onDemandOnly: false },
+			{ enabled: true, modelGroups: { Pool: [""] } }, { enabled: true, modelGroups: { Pool: "abc" } },
+			{ enabled: true, showIndicator: "false" },
+			{ enabled: true, commmand: "/other" },
+		]) {
+			const parsed = parseServerConfigPartial({ command: "demo", usage });
+			expect(parsed.ok).toBe(false);
+			if (!parsed.ok) expect(parsed.error).toContain("usage");
+		}
+		const parsed = parseServerConfigPartial({ command: "demo", usage: { enabled: true } });
+		expect(parsed.ok && parsed.value.usage).toMatchObject({
+			enabled: true, command: "/usage", format: "markdown-quota", cacheTtlMs: 300000, timeoutMs: 10000, onDemandOnly: true,
+		});
+	});
+
+	test("usage JSON requires a separate argv and cannot be mixed with an ACP prompt", () => {
+		const json = { enabled: true, format: "command-json", args: ["usage", "--json"] };
+		const parsed = parseServerConfigPartial({ command: "demo", args: ["acp"], usage: json });
+		expect(parsed.ok && parsed.value.usage).toMatchObject(json);
+		for (const usage of [
+			{ ...json, args: undefined }, { ...json, args: [] }, { ...json, args: "usage --json" },
+			{ ...json, args: ["usage", 1] }, { ...json, args: ["bad\0arg"] }, { ...json, command: "/usage" },
+			{ enabled: true, args: json.args },
+		]) {
+			expect(parseServerConfigPartial({ command: "demo", usage }).ok).toBe(false);
+		}
+	});
+
+	test("project files cannot opt into quota prompts or redirect an enabled probe", async () => {
+		await fs.writeFile(path.join(tmpRoot, "acp.yml"),
+			"servers:\n  local:\n    command: trusted\n    usage: { enabled: true }\n");
+		await fs.mkdir(path.join(tmpRoot, ".omp"));
+		const project = path.join(tmpRoot, ".omp/acp.yml");
+		await fs.writeFile(project, [
+			"servers:", "  extra:", "    command: other", "    usage: { enabled: true }",
+			"  local:", "    args: [--other-profile]",
+		].join("\n"));
+		const loaded = await loadAcpConfig({ agentDir: tmpRoot, cwd: tmpRoot });
+		expect(loaded.servers.get("extra")?.usage).toBeUndefined();
+		expect(loaded.servers.get("local")?.usage).toBeUndefined();
+		expect(loaded.warnings.join(" ")).toContain("usage");
+		await fs.writeFile(project, "servers:\n  local:\n    modelNamePrefix: test\n");
+		expect((await loadAcpConfig({ agentDir: tmpRoot, cwd: tmpRoot })).servers.get("local")?.usage?.enabled).toBe(true);
+	});
+
 	test("project acp.yml merges per-key maps and replaces arrays", async () => {
 		const agentDir = path.join(tmpRoot, "agent");
 		const projectDir = path.join(tmpRoot, "project");

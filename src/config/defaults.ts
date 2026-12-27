@@ -18,7 +18,8 @@ export function defaultAcpConfigObject(): { servers: Record<string, AcpServerCon
 	return {
 		servers: {
 			agy: {
-				name: "Antigravity (ACP)",
+				name: "[ACP] Antigravity",
+				modelNamePrefix: "[ACP]",
 				command: "agy",
 				args: [
 					"acp",
@@ -50,7 +51,8 @@ export function defaultAcpConfigObject(): { servers: Record<string, AcpServerCon
 				},
 			},
 			hermes: {
-				name: "Hermes (ACP)",
+				name: "[ACP] Hermes",
+				modelNamePrefix: "[ACP]",
 				command: "hermes-acp",
 				args: ["--accept-hooks"],
 				loginArgs: ["--setup"],
