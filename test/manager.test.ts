@@ -68,7 +68,7 @@ afterEach(async () => {
 function createFakePi() {
 	const providers = new Map<string, ProviderConfig>();
 	const unregistered: string[] = [];
-	const commands = new Map<string, (args: string, ctx: ExtensionCommandContext) => Promise<void>>();
+	const commands = new Map<string, Parameters<ExtensionAPI["registerCommand"]>[1]>();
 	const shutdownHandlers: Array<() => void | Promise<void>> = [];
 
 	const pi: ExtensionAPI = {
@@ -80,7 +80,7 @@ function createFakePi() {
 			unregistered.push(name);
 		},
 		registerCommand(name, options) {
-			commands.set(name, options.handler);
+			commands.set(name, options);
 		},
 		on(_event, handler) {
 			shutdownHandlers.push(handler);
@@ -228,6 +228,44 @@ function createManager(): AcpProviderManager {
 	);
 }
 
+describe("/acp argument completions", () => {
+	test("offers the four actions, filters prefixes and leaves new IDs to the user", async () => {
+		const fake = createFakePi();
+		await createManager().initialize(fake.pi, projectDir);
+		const complete = fake.commands.get("acp")!.getArgumentCompletions;
+		const options = complete?.("");
+		expect(options?.map(item => item.label)).toEqual(["status", "add", "reload", "doctor"]);
+		expect(options?.every(item => item.description && item.value === `${item.label} `)).toBe(true);
+		expect(complete?.("Do")?.map(item => item.value)).toEqual(["doctor "]);
+		expect(complete?.("ad")?.[0].hint).toBe("d [id]");
+		for (const text of ["unknown", "status ", "reload x", "add ", "add local", "doctor local extra"]) {
+			expect(complete?.(text)).toBeNull();
+		}
+	});
+
+	test("completes doctor with live enabled IDs and replaces the whole argument prefix", async () => {
+		await writeAcpConfig({
+			alpha: { command: "unused", name: "Alpha server" },
+			beta: { command: "unused" },
+			archived: { command: "unused", enabled: false },
+		});
+		const fake = createFakePi();
+		const manager = createManager();
+		await manager.initialize(fake.pi, projectDir);
+		const complete = fake.commands.get("acp")!.getArgumentCompletions;
+		expect(complete?.("doctor ")?.map(item => item.label)).toEqual(["alpha", "beta"]);
+		expect(complete?.("doctor   AL")?.[0]).toMatchObject({
+			label: "alpha", value: "doctor alpha ", description: "Alpha server",
+		});
+		expect(complete?.("doctor unknown")).toBeNull();
+		expect(complete?.("doctor alpha ")).toBeNull();
+
+		await writeAcpConfig({ gamma: { command: "unused" } });
+		await manager.reload(projectDir);
+		expect(complete?.("doctor ")?.map(item => item.value)).toEqual(["doctor gamma "]);
+	});
+});
+
 describe("/acp add", () => {
 	async function setup(inputs: string[], choice?: string) {
 		const manager = createManager();
@@ -253,7 +291,7 @@ describe("/acp add", () => {
 		return {
 			ctx, manager, refreshed, notifications, providers: fake.providers, config,
 			read: () => fs.readFile(config, "utf8"),
-			run: (args = "add") => fake.commands.get("acp")!(args, ctx),
+			run: (args = "add") => fake.commands.get("acp")!.handler(args, ctx),
 		};
 	}
 
@@ -392,7 +430,7 @@ servers:
 			"utf8",
 		);
 
-		const cmd = fakePi.commands.get("acp")!;
+		const cmd = fakePi.commands.get("acp")!.handler;
 		const fakeCtx = createFakeContext(projectDir);
 		await cmd("reload", fakeCtx.ctx);
 
@@ -581,7 +619,7 @@ servers:
 		const lifecycle = await readJsonLines(lifecycleLogPath);
 		expect(lifecycle.filter(e => e.event === "spawn").length).toBe(1);
 
-		const cmd = fakePi.commands.get("acp")!;
+		const cmd = fakePi.commands.get("acp")!.handler;
 		const fakeCtx = createFakeContext(projectDir);
 		await cmd("status", fakeCtx.ctx);
 		const statusText = fakeCtx.notifications.at(-1)?.message ?? "";

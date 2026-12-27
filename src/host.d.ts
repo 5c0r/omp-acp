@@ -658,6 +658,12 @@ declare module "@oh-my-pi/pi-coding-agent" {
 			name: string,
 			options: {
 				description?: string;
+				getArgumentCompletions?: (argumentPrefix: string) => {
+					value: string;
+					label: string;
+					description?: string;
+					hint?: string;
+				}[] | null;
 				handler: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
 			},
 		): void;

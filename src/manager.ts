@@ -28,7 +28,35 @@ import type { AcpDiscoveredServer, AcpServerConfig, AcpServerMetadata, HostBindi
 const AUTH_CREDENTIAL_EXPIRES = 4_102_444_800_000;
 const ENABLED_SENTINEL = "omp-acp:enabled";
 const URL_PATTERN = /https?:\/\/[^\s"'<>]+/g;
-const ACP_USAGE = "/acp [status | add [id] | reload | doctor [id]]";
+const ACP_ACTIONS = [
+	{ name: "status", description: "Show server status and configuration paths" },
+	{ name: "add", usage: " [id]", description: "Add a server to this profile" },
+	{ name: "reload", description: "Reload configuration and refresh models" },
+	{ name: "doctor", usage: " [id]", description: "Check one server or all enabled servers" },
+];
+const ACP_USAGE = `/acp [${ACP_ACTIONS.map(({ name, usage = "" }) => name + usage).join(" | ")}]`;
+
+function completeAcpArgs(prefix: string, configs: ReadonlyMap<string, AcpServerConfig>) {
+	const [action, id, extra] = prefix.trimStart().toLowerCase().split(/\s+/, 3);
+	if (id === undefined) {
+		const matches = ACP_ACTIONS
+			.filter(({ name }) => name.startsWith(action))
+			.map(({ name, usage = "", description }) => ({
+				value: `${name} `,
+				label: name,
+				description,
+				hint: name.slice(action.length) + usage || undefined,
+			}));
+		return matches.length ? matches : null;
+	}
+	if (action !== "doctor" || extra !== undefined) return null;
+
+	// OMP replaces the entire argument prefix, not just the server ID.
+	const matches = [...configs]
+		.filter(([key, config]) => config.enabled !== false && key.startsWith(id))
+		.map(([key, config]) => ({ value: `doctor ${key} `, label: key, description: config.name }));
+	return matches.length ? matches : null;
+}
 
 function parseCommandArgs(text: string): string[] | undefined {
 	const value = text.trim();
@@ -101,6 +129,7 @@ export class AcpProviderManager {
 
 		pi.registerCommand("acp", {
 			description: "Add, inspect, reload, or health-check ACP providers",
+			getArgumentCompletions: prefix => completeAcpArgs(prefix, this.#configs),
 			handler: async (args, ctx) => {
 				await this.handleCommand(args, ctx);
 			},

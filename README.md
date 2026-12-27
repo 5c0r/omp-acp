@@ -46,6 +46,8 @@ Start OMP and run `/acp doctor hermes`. If your setup requires interactive autho
 
 ## Check the connection
 
+Type `/acp` followed by a space to see the available actions. Keep typing to filter them, or press Tab to complete the selected action. After `/acp doctor `, the menu suggests enabled server IDs. Running `/acp` without arguments shows status.
+
 | In OMP | What it does |
 | --- | --- |
 | `/acp status` | Shows configuration paths, missing binaries, active and idle processes, and the last discovery error. |
