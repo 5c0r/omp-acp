@@ -13,6 +13,9 @@
     "test": "bun test",
     "typecheck": "tsc --noEmit"
   },
+  "devDependencies": {
+    "@oh-my-pi/pi-utils": "19.9.0"
+  },
   "omp": {
     "extensions": ["./src/index.ts"]
   },
