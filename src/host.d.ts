@@ -1,6 +1,6 @@
 /**
- * Ambient declarations for zero-node_modules TypeScript checking of omp-acp.
- * Mirrors the exact runtime contracts exposed by oh-my-pi, Bun, and Node builtins.
+ * Runtime types supplied by the OMP extension host, Bun, and Node builtins.
+ * The ACP transport uses the published pi-utils declarations directly.
  */
 
 declare namespace Bun {

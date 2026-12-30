@@ -1374,6 +1374,7 @@ describe("AcpSubprocessClient NDJSON framing, stderr capture, and teardown", () 
 			expect(afterAbortStats.forkCount).toBe(4);
 			expect(afterAbortStats.cancelledIds).toHaveLength(2);
 			expect(afterAbortStats.cancelledIds).toEqual(afterAbortStats.hangingIds);
+			expect((afterAbortStats.cancelledIds as unknown[]).every(id => typeof id === "number")).toBe(true);
 			expect(client.supportsSessionResume).toBe(true);
 			expect(client.supportsSessionFork).toBe(true);
 
@@ -1424,6 +1425,210 @@ describe("AcpSubprocessClient NDJSON framing, stderr capture, and teardown", () 
 			expect(finalStats.forkCount).toBe(5);
 		} finally {
 			await client.close();
+		}
+	});
+
+	test("supports legacy session/set_model, spec-compliant $/cancel_request with late replies, fast EOF drain, pre-handshake non-JSON errors, and unsupported client RPCs", async () => {
+		// 1. Legacy session/set_model, $/cancel_request { requestId }, late reply tolerance, line-breaker escaping,
+		//    inbound unsupported method -32601, and graceful close() session/cancel notification.
+		const script = `
+			process.stdin.setEncoding("utf8");
+			let buf = "";
+			let nextInboundId = 900;
+			const modelCalls = [];
+			const cancelledRequestIds = [];
+			const sessionCancels = [];
+			const inboundErrors = [];
+			let rawPromptLine = "";
+			let pendingModelHangId = null;
+			let activePromptId = null;
+
+			function send(obj) {
+				process.stdout.write(JSON.stringify(obj) + "\\n");
+			}
+
+			process.stdin.on("data", chunk => {
+				buf += chunk;
+				let nl;
+				while ((nl = buf.indexOf("\\n")) >= 0) {
+					const rawLine = buf.slice(0, nl);
+					const line = rawLine.trim();
+					buf = buf.slice(nl + 1);
+					if (!line) continue;
+					const msg = JSON.parse(line);
+					if (msg.method === "$/cancel_request") {
+						const rid = msg.params?.requestId;
+						cancelledRequestIds.push(rid);
+						if (rid === pendingModelHangId) {
+							// Send a late response after cancellation to prove ClientSideConnection drops it cleanly.
+							send({ jsonrpc: "2.0", id: rid, result: { late: true } });
+							pendingModelHangId = null;
+						}
+					} else if (msg.method === "session/cancel") {
+						sessionCancels.push(msg.params?.sessionId ?? null);
+						process.stderr.write("CANCELLED:" + String(msg.params?.sessionId ?? "") + "\\n");
+						if (activePromptId !== null) {
+							send({ jsonrpc: "2.0", id: activePromptId, result: { stopReason: "cancelled" } });
+							activePromptId = null;
+						}
+					} else if (msg.method === "initialize") {
+						send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "wire-edge" } } });
+					} else if (msg.method === "session/set_model") {
+						modelCalls.push({ idType: typeof msg.id, id: msg.id, params: msg.params });
+						if (msg.params?.modelId === "hang-model") {
+							pendingModelHangId = msg.id;
+						} else if (msg.params?.modelId === "bad-model") {
+							send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "Unknown model" } });
+						} else {
+							send({ jsonrpc: "2.0", id: msg.id, result: { activeModel: msg.params?.modelId } });
+						}
+					} else if (msg.method === "session/prompt") {
+						rawPromptLine = rawLine;
+						const text = msg.params?.prompt?.[0]?.text ?? "";
+						if (text === "hold-open") {
+							activePromptId = msg.id;
+							send({
+								jsonrpc: "2.0",
+								method: "session/update",
+								params: {
+									sessionId: msg.params.sessionId,
+									update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "holding" } },
+								},
+							});
+						} else {
+							const reqId = nextInboundId++;
+							send({ jsonrpc: "2.0", id: reqId, method: "fs/read_text_file", params: { sessionId: msg.params.sessionId, path: "/etc/hosts" } });
+							activePromptId = msg.id;
+						}
+					} else if (msg.method === "session/set_mode") {
+						send({
+							jsonrpc: "2.0",
+							id: msg.id,
+							result: {
+								modelCalls,
+								cancelledRequestIds,
+								sessionCancels,
+								inboundErrors,
+								escapedLineBreakers:
+									rawPromptLine.includes("\\\\u2028") &&
+									rawPromptLine.includes("\\\\u2029") &&
+									rawPromptLine.includes("\\\\u0085"),
+							},
+						});
+					} else if (msg.id !== undefined && msg.error) {
+						inboundErrors.push({ id: msg.id, code: msg.error.code });
+						if (activePromptId !== null) {
+							send({ jsonrpc: "2.0", id: activePromptId, result: { stopReason: "end_turn" } });
+							activePromptId = null;
+						}
+					}
+				}
+			});
+		`;
+
+		const client = spawnInlineScript(script, []);
+		try {
+			await client.initialize();
+
+			// Legacy session/set_model roundtrip + RPC error mapping.
+			expect(await client.setSessionModel({ sessionId: "s-1", modelId: "claude-opus" })).toEqual({
+				activeModel: "claude-opus",
+			});
+			let modelErr: unknown;
+			try {
+				await client.setSessionModel({ sessionId: "s-1", modelId: "bad-model" });
+			} catch (err) {
+				modelErr = err;
+			}
+			expect(modelErr instanceof AcpRpcError).toBe(true);
+			expect((modelErr as AcpRpcError).code).toBe(-32602);
+
+			// Aborting a hung legacy session/set_model sends $/cancel_request with { requestId } and survives late reply.
+			let hangErr: unknown;
+			try {
+				await client.setSessionModel({ sessionId: "s-1", modelId: "hang-model" }, AbortSignal.timeout(30));
+			} catch (err) {
+				hangErr = err;
+			}
+			expect(hangErr instanceof AcpRpcError).toBe(false);
+			expect((hangErr as Error).message).toMatch(/aborted/);
+
+			// Line-breaker escaping on outbound frames + inbound unsupported method returns -32601.
+			const promptRes = await client.prompt({
+				sessionId: "s-1",
+				prompt: [{ type: "text", text: "a\u2028b\u2029c\u0085d" }],
+			});
+			expect(promptRes.stopReason).toBe("end_turn");
+
+			const stats = (await client.setSessionMode({ sessionId: "s-1", modeId: "stats" })) as {
+				modelCalls: Array<{ idType: string; id: number; params: { sessionId: string; modelId: string } }>;
+				cancelledRequestIds: number[];
+				inboundErrors: Array<{ id: number; code: number }>;
+				escapedLineBreakers: boolean;
+			};
+			expect(stats.modelCalls.map(c => c.params)).toEqual([
+				{ sessionId: "s-1", modelId: "claude-opus" },
+				{ sessionId: "s-1", modelId: "bad-model" },
+				{ sessionId: "s-1", modelId: "hang-model" },
+			]);
+			expect(stats.modelCalls.every(c => c.idType === "number")).toBe(true);
+			expect(stats.cancelledRequestIds).toEqual([stats.modelCalls[2]!.id]);
+			expect(stats.inboundErrors).toEqual([{ id: 900, code: -32601 }]);
+			expect(stats.escapedLineBreakers).toBe(true);
+
+			// Active prompt cancellation during graceful close().
+			const holding = Promise.withResolvers<void>();
+			client.onSessionUpdate(n => {
+				const update = n.update as SessionUpdateChunk;
+				if (
+					update.sessionUpdate === "agent_message_chunk" &&
+					update.content &&
+					"text" in update.content &&
+					update.content.text === "holding"
+				) {
+					holding.resolve();
+				}
+			});
+			const openPrompt = client.prompt({
+				sessionId: "s-1",
+				prompt: [{ type: "text", text: "hold-open" }],
+			});
+			void openPrompt.catch(() => undefined);
+			await holding.promise;
+			await client.close();
+			expect(client.isClosed).toBe(true);
+			expect(client.stderrTail()).toContain("CANCELLED:s-1");
+		} finally {
+			await client.close();
+		}
+
+		// 2. Fast-exiting child writes a response and immediately closes stdout: buffered response must still drain.
+		const fastExitClient = spawnInlineScript(`
+			process.stdin.setEncoding("utf8");
+			process.stdin.once("data", chunk => {
+				const msg = JSON.parse(chunk.trim());
+				process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "fast-exit" } } }) + "\\n", () => {
+					process.exit(0);
+				});
+			});
+		`);
+		try {
+			const init = await fastExitClient.initialize();
+			expect(init.agentInfo?.name).toBe("fast-exit");
+		} finally {
+			await fastExitClient.close();
+		}
+
+		// 3. Non-JSON stdout followed by immediate EOF surfaces the handshake diagnostic error.
+		const bannerOnlyClient = spawnInlineScript(`
+			process.stdout.write("not json at all\\nstill not json\\n", () => process.exit(0));
+		`);
+		try {
+			await expect(bannerOnlyClient.initialize()).rejects.toThrow(
+				/ACP stdout closed before JSON-RPC handshake; non-JSON stdout: not json at all \| still not json/,
+			);
+		} finally {
+			await bannerOnlyClient.close();
 		}
 	});
 });
