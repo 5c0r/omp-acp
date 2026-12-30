@@ -287,10 +287,11 @@ export class ChildProcessAcpTransport {
 		}
 
 		if (Object.hasOwn(parsed, "error") && parsed.error !== undefined && parsed.error !== null && !Object.hasOwn(parsed, "result")) {
+			const message = typeof parsed.error === "string" ? parsed.error : "Unknown JSON-RPC error";
 			this.#enqueueReadable({
 				jsonrpc: "2.0",
 				id: parsed.id,
-				error: { code: -32603, message: String(parsed.error) },
+				error: { code: -32603, message },
 			});
 			return;
 		}

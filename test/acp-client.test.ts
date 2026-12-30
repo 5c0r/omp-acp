@@ -1631,6 +1631,67 @@ describe("AcpSubprocessClient NDJSON framing, stderr capture, and teardown", () 
 			await bannerOnlyClient.close();
 		}
 	});
+
+	test("normalizes non-object JSON-RPC error payloads without coercing hostile shapes and keeps subsequent RPCs working", async () => {
+		const script = `
+			process.stdin.setEncoding("utf8");
+			let buf = "";
+			function send(obj) {
+				process.stdout.write(JSON.stringify(obj) + "\\n");
+			}
+			process.stdin.on("data", chunk => {
+				buf += chunk;
+				let nl;
+				while ((nl = buf.indexOf("\\n")) >= 0) {
+					const line = buf.slice(0, nl).trim();
+					buf = buf.slice(nl + 1);
+					if (!line) continue;
+					const msg = JSON.parse(line);
+					if (msg.method === "initialize") {
+						send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "malformed-err" } } });
+					} else if (msg.method === "session/set_mode") {
+						if (msg.params?.modeId === "hostile-array") {
+							send({ jsonrpc: "2.0", id: msg.id, error: [{ toString: null, valueOf: null }] });
+						} else if (msg.params?.modeId === "literal-string") {
+							send({ jsonrpc: "2.0", id: msg.id, error: "literal failure" });
+						} else if (msg.params?.modeId === "numeric") {
+							send({ jsonrpc: "2.0", id: msg.id, error: 42 });
+						} else {
+							send({ jsonrpc: "2.0", id: msg.id, result: { ok: msg.params?.modeId } });
+						}
+					}
+				}
+			});
+		`;
+
+		const client = spawnInlineScript(script, []);
+		try {
+			await client.initialize();
+
+			for (const [modeId, expectedMessage] of [
+				["hostile-array", "Unknown JSON-RPC error"],
+				["literal-string", "literal failure"],
+				["numeric", "Unknown JSON-RPC error"],
+			] as const) {
+				let caught: unknown;
+				try {
+					await client.setSessionMode({ sessionId: "s-1", modeId });
+				} catch (err) {
+					caught = err;
+				}
+				expect(caught instanceof AcpRpcError).toBe(true);
+				expect((caught as AcpRpcError).code).toBe(-32603);
+				expect((caught as AcpRpcError).message).toBe(expectedMessage);
+
+				// Connection must remain healthy and serve the next RPC after each malformed error.
+				expect(await client.setSessionMode({ sessionId: "s-1", modeId: `after-${modeId}` })).toEqual({
+					ok: `after-${modeId}`,
+				});
+			}
+		} finally {
+			await client.close();
+		}
+	});
 });
 
 class TestEventStream implements AssistantMessageEventStream {
