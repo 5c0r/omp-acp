@@ -3,6 +3,7 @@ import type {
 	Context,
 	DeveloperMessage,
 	Message,
+	SimpleStreamOptions,
 	Tool,
 	ToolResultMessage,
 	UserContentBlock,
@@ -44,6 +45,19 @@ export type TurnPlan =
 		kind: "fresh_replay";
 		messages: readonly Message[];
 	};
+
+// OMP summary forks can reuse the live session's id and map without passing a parent id.
+// A child with a distinct id and its own state, on the other hand, owns its history.
+export function isSideRequest(options?: SimpleStreamOptions): boolean {
+	if (options?.parentProviderSessionState && options.providerSessionState === options.parentProviderSessionState) {
+		return true;
+	}
+	if (options?.parentSessionId) {
+		return !options.sessionId || options.sessionId === options.parentSessionId ||
+			!options.parentProviderSessionState || !options.providerSessionState;
+	}
+	return options?.cursorRole === "fork";
+}
 
 export function normalizeSystemPrompt(systemPrompt: Context["systemPrompt"]): string {
 	if (typeof systemPrompt === "string") return systemPrompt.trim();
@@ -304,23 +318,47 @@ export function planTurn(
 	return { kind: "fresh_replay", messages };
 }
 
-function replayTextBytes(blocks: readonly ContentBlock[]): number {
-	let totalBytes = 0;
-	for (const block of blocks) {
-		if (block.type === "text") {
-			totalBytes += Buffer.byteLength(block.text, "utf8");
-		}
+export class ReplayBudgetError extends Error {
+	readonly canCompact: boolean;
+	readonly size: string;
+
+	constructor(totalBytes: number, fixedBytes: number, maxReplayBytes: number) {
+		const size = `${totalBytes} UTF-8 bytes; maxReplayBytes=${maxReplayBytes}`;
+		const canCompact = fixedBytes <= maxReplayBytes;
+		super(
+			canCompact
+				? `ACP replay prompt is too long (${size}). Run /compact or start a new session.`
+				: `ACP replay blocked (${size}). Even without history, ${fixedBytes} bytes are required. ` +
+				"Shorten the current input, pending tool output, or inline instructions.",
+		);
+		this.canCompact = canCompact;
+		this.size = size;
 	}
-	return totalBytes;
 }
 
-export function assertReplayBudget(blocks: readonly ContentBlock[], maxReplayBytes?: number): void {
+function measureReplay(blocks: readonly ContentBlock[], historyStart: number, historyEnd: number) {
+	let totalBytes = 0;
+	let fixedBytes = 0;
+	for (const [index, block] of blocks.entries()) {
+		if (block.type === "text") {
+			const bytes = Buffer.byteLength(block.text, "utf8");
+			totalBytes += bytes;
+			if (index < historyStart || index >= historyEnd) fixedBytes += bytes;
+		}
+	}
+	return { totalBytes, fixedBytes };
+}
+
+export function assertReplayBudget(
+	blocks: readonly ContentBlock[],
+	maxReplayBytes?: number,
+	historyStart = 0,
+	historyEnd = blocks.length,
+): void {
 	if (maxReplayBytes === undefined) return;
-	const totalBytes = replayTextBytes(blocks);
+	const { totalBytes, fixedBytes } = measureReplay(blocks, historyStart, historyEnd);
 	if (totalBytes > maxReplayBytes) {
-		throw new Error(
-			`ACP replay prompt is too long (${totalBytes} UTF-8 bytes exceeds maxReplayBytes limit of ${maxReplayBytes}); compact the session or start a new session to continue.`,
-		);
+		throw new ReplayBudgetError(totalBytes, fixedBytes, maxReplayBytes);
 	}
 }
 
@@ -485,8 +523,11 @@ export function buildReplayBlocks(
 		flushReplayText(target, text);
 	}
 
+	// Only the rendered history is reclaimable. Count actual blocks, including
+	// separators around images, without interpreting tags in user-supplied text.
 	const historyStartBlock = blocks.length;
 	if (historyEnd > 0) appendHistory(blocks);
+	const historyEndBlock = blocks.length;
 
 	if (historyEnd < splitIndex) {
 		blocks.push(...buildLateToolResultBlocks(messages.slice(historyEnd, splitIndex) as ToolResultMessage[], []));
@@ -506,10 +547,11 @@ export function buildReplayBlocks(
 	}
 
 	if (maxReplayBytes === undefined) return blocks;
-	const excessBytes = replayTextBytes(blocks) - maxReplayBytes;
+	const { totalBytes, fixedBytes } = measureReplay(blocks, historyStartBlock, historyEndBlock);
+	const excessBytes = totalBytes - maxReplayBytes;
 	if (excessBytes <= 0) return blocks;
 
-	if (historyEnd > 0) {
+	if (historyEnd > 0 && fixedBytes <= maxReplayBytes) {
 		const shortened: ContentBlock[] = [];
 		const budget = { excessBytes };
 		appendHistory(shortened, budget);
@@ -519,7 +561,7 @@ export function buildReplayBlocks(
 			for (let i = 0; i < shortened.length; i++) blocks[historyStartBlock + i] = shortened[i]!;
 		}
 	}
-	assertReplayBudget(blocks, maxReplayBytes);
+	assertReplayBudget(blocks, maxReplayBytes, historyStartBlock, historyEndBlock);
 	return blocks;
 }
 

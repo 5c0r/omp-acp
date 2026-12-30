@@ -28,8 +28,10 @@ import {
 	computeSessionKey,
 	digestMessage,
 	formatToolResultForMcp,
+	isSideRequest,
 	normalizeSystemPrompt,
 	planTurn,
+	ReplayBudgetError,
 	type SessionLedger,
 	stableStringify,
 	userMessageToContentBlocks,
@@ -618,6 +620,19 @@ export class AcpSessionHost implements ProviderSessionState {
 					await this.closeActiveProcess();
 				}
 			}
+			// Don't launch a worker for a replay known to fail locally. Defer when
+			// we might reattach or the server's MCP capabilities affect inline text.
+			let checkedReplay: ContentBlock[] | undefined;
+			if (
+				this.#config.maxReplayBytes !== undefined && !this.hasLiveProcess &&
+				!this.#ledger?.supportsResumeSession && !this.#ledger?.supportsLoadSession
+			) {
+				const { consumedSystemPrompt } = resolveSessionMeta(this.#config.sessionMeta, "");
+				if (consumedSystemPrompt || !this.#config.liveToolUpdates || tools.length === 0) {
+					const inline = consumedSystemPrompt ? undefined : buildBridgeSystemPrompt(cloakedSystemPrompt ?? context.systemPrompt, tools);
+					checkedReplay = buildReplayBlocks(context.messages, inline, this.#config.maxReplayBytes);
+				}
+			}
 			await this.#ensureProcess(cwd, tools, toolsKey, options?.signal);
 			if (this.#disposed || !this.#client || !this.#bridge) {
 				throw this.#closedError();
@@ -747,7 +762,7 @@ export class AcpSessionHost implements ProviderSessionState {
 						model,
 						options,
 						stepEpoch,
-						options?.signal,
+						checkedReplay,
 					);
 					bridge = prepared.bridge;
 					promptToRun = prepared.prompt;
@@ -787,7 +802,6 @@ export class AcpSessionHost implements ProviderSessionState {
 						model,
 						options,
 						stepEpoch,
-						options?.signal,
 					);
 					bridge = prepared.bridge;
 					promptToRun = prepared.prompt;
@@ -826,7 +840,6 @@ export class AcpSessionHost implements ProviderSessionState {
 							model,
 							options,
 							stepEpoch,
-							options?.signal,
 						);
 						bridge = prepared.bridge;
 						promptToRun = prepared.prompt;
@@ -854,7 +867,6 @@ export class AcpSessionHost implements ProviderSessionState {
 							model,
 							options,
 							stepEpoch,
-							options?.signal,
 						);
 						bridge = prepared.bridge;
 						promptToRun = prepared.prompt;
@@ -1128,6 +1140,19 @@ export class AcpSessionHost implements ProviderSessionState {
 			if (!this.#disposed) {
 				this.#diagnostics?.record("reason.error");
 			}
+			if (error instanceof ReplayBudgetError) {
+				if (!this.#disposed) await this.closeActiveProcess();
+				if (options?.signal?.aborted) {
+					writer.abort();
+				} else if (isSideRequest(options)) {
+					// OMP's summarizer halves its serialized window on overflow text.
+					// A side request must never ask to compact the parent session.
+					writer.fail(new Error(`ACP side prompt is too long (${error.size}). Use a smaller input window.`));
+				} else {
+					writer.fail(error, { requiresCompaction: error.canCompact });
+				}
+				return;
+			}
 			writer.fail(error instanceof Error ? this.#normalizePromptError(error) : error);
 			if (!this.#disposed && this.#client?.isClosed) {
 				await this.closeActiveProcess();
@@ -1393,20 +1418,28 @@ export class AcpSessionHost implements ProviderSessionState {
 		}
 	}
 
-	async #openFreshSession(
+	async #prepareFreshReplayPrompt(
+		client: AcpSubprocessClient,
+		tools: readonly Tool[],
+		toolsKey: string,
 		cwd: string,
 		systemPrompt: string,
+		messages: readonly Message[],
 		model: Model,
 		options: SimpleStreamOptions | undefined,
 		epoch: number,
-		signal?: AbortSignal,
-	): Promise<{ sessionId: string; consumedSystemPrompt: boolean }> {
+		checkedReplay?: ContentBlock[],
+	): Promise<{ bridge: McpToolBridge; prompt: ContentBlock[] }> {
+		this.#throwIfStaleEpoch(epoch);
+		const signal = options?.signal;
+		const { meta, consumedSystemPrompt } = resolveSessionMeta(this.#config.sessionMeta, systemPrompt);
+		const buildPrompt = (instructions?: string) => buildReplayBlocks(messages, instructions, this.#config.maxReplayBytes);
+		let prompt = checkedReplay ?? buildPrompt(consumedSystemPrompt ? undefined : systemPrompt);
+		const bridge = await this.#ensureBridgeForNewSession(client, tools, toolsKey, epoch, signal);
 		const startedAt = Date.now();
 		try {
 			this.#throwIfStaleEpoch(epoch);
-			const client = this.#client!;
 			const mcpServers = this.#mcpSpec ? [this.#mcpSpec] : [];
-			let { meta, consumedSystemPrompt } = resolveSessionMeta(this.#config.sessionMeta, systemPrompt);
 
 			let created: NewSessionResponse;
 			if (this.#bridgeMode === "session_http") {
@@ -1419,8 +1452,8 @@ export class AcpSessionHost implements ProviderSessionState {
 				);
 			} catch (error) {
 				if (meta && error instanceof AcpRpcError && error.code === -32602) {
-					meta = undefined;
-					consumedSystemPrompt = false;
+					// A server rejecting metadata moves the policy into the replay budget.
+					if (consumedSystemPrompt) prompt = buildPrompt(systemPrompt);
 					created = await client.newSession({ cwd, mcpServers }, signal);
 				} else {
 					throw error;
@@ -1438,32 +1471,10 @@ export class AcpSessionHost implements ProviderSessionState {
 			this.#throwIfStaleEpoch(epoch);
 			await this.#applyModelAndEffort(created.sessionId, model, options, false, signal);
 			this.#throwIfStaleEpoch(epoch);
-			return { sessionId: created.sessionId, consumedSystemPrompt };
+			return { bridge, prompt };
 		} finally {
 			this.#diagnostics?.record("host.new_session", Math.max(0, Date.now() - startedAt));
 		}
-	}
-
-	async #prepareFreshReplayPrompt(
-		client: AcpSubprocessClient,
-		tools: readonly Tool[],
-		toolsKey: string,
-		cwd: string,
-		systemPrompt: string,
-		messages: readonly Message[],
-		model: Model,
-		options: SimpleStreamOptions | undefined,
-		epoch: number,
-		signal?: AbortSignal,
-	): Promise<{ bridge: McpToolBridge; prompt: ContentBlock[] }> {
-		const bridge = await this.#ensureBridgeForNewSession(client, tools, toolsKey, epoch, signal);
-		const opened = await this.#openFreshSession(cwd, systemPrompt, model, options, epoch, signal);
-		const prompt = buildReplayBlocks(
-			messages,
-			opened.consumedSystemPrompt ? undefined : systemPrompt,
-			this.#config.maxReplayBytes,
-		);
-		return { bridge, prompt };
 	}
 
 	async #tryForkSession(

@@ -187,9 +187,11 @@ If an edit fails with a stale hashline tag, have the model read the file again a
 
 ### Resuming a session can resend history
 
-When a server cannot resume or load a session, the extension may send the conversation history to a new session. This can consume input tokens. If replay exceeds `maxReplayBytes`, compact the conversation or start a new one. The replay limit counts UTF-8 bytes, not model tokens.
+If an ACP session can't be resumed or loaded, the extension may need to send the conversation to a new session. This can consume input tokens. The optional `servers.<id>.maxReplayBytes` caps the **UTF-8 text bytes in that replay**, not the model's context window. For example, a replay can exceed a 188,000-byte cap well before a 500,000-token window fills up. Turns that send only new messages aren't subject to this cap.
 
-If a replay would exceed `maxReplayBytes`, the extension shortens historical tool arguments and result text, oldest first, and marks each cut with `[... omitted]`. It stops as soon as the replay fits. This doesn't shorten your messages, inline instructions, or pending tool results. If those alone are too large, shorten the input or tool output instead.
+If a replay would exceed `maxReplayBytes`, the extension first shortens historical tool arguments and result text, oldest first, and marks each cut with `[... omitted]`. It stops as soon as the replay fits. This doesn't shorten your messages, inline instructions, or pending tool results.
+
+If the remaining history still causes an overflow, the extension asks OMP to compact the session before retrying. This requires an OMP version with `errorRequiresCompaction` support and a usable compaction method. If automatic recovery stops, try `/compact` or `/new`. If the current input, pending tool output and inline instructions alone exceed the cap, shorten them instead.
 
 ## Update or remove
 
