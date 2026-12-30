@@ -9,6 +9,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { AcpSubprocessClient, evaluatePermissionRequest, redactSecrets, ToolCallTracker } from "../src/acp/client";
 import { AcpRpcError, type PermissionToolCall, type SessionUpdateChunk } from "../src/acp/protocol";
+import { ChildProcessAcpTransport } from "../src/acp/stream";
 import { AcpSessionHost } from "../src/session/host";
 import { StepWriter } from "../src/session/step-writer";
 import { defaultCalculateCost } from "../src/types";
@@ -1374,6 +1375,7 @@ describe("AcpSubprocessClient NDJSON framing, stderr capture, and teardown", () 
 			expect(afterAbortStats.forkCount).toBe(4);
 			expect(afterAbortStats.cancelledIds).toHaveLength(2);
 			expect(afterAbortStats.cancelledIds).toEqual(afterAbortStats.hangingIds);
+			expect((afterAbortStats.cancelledIds as unknown[]).every(id => typeof id === "number")).toBe(true);
 			expect(client.supportsSessionResume).toBe(true);
 			expect(client.supportsSessionFork).toBe(true);
 
@@ -1424,6 +1426,388 @@ describe("AcpSubprocessClient NDJSON framing, stderr capture, and teardown", () 
 			expect(finalStats.forkCount).toBe(5);
 		} finally {
 			await client.close();
+		}
+	});
+
+	test("supports legacy session/set_model, spec-compliant $/cancel_request with late replies, fast EOF drain, pre-handshake non-JSON errors, and unsupported client RPCs", async () => {
+		// 1. Legacy session/set_model, $/cancel_request { requestId }, late reply tolerance, line-breaker escaping,
+		//    inbound unsupported method -32601, and graceful close() session/cancel notification.
+		const script = `
+			process.stdin.setEncoding("utf8");
+			let buf = "";
+			let nextInboundId = 900;
+			const modelCalls = [];
+			const cancelledRequestIds = [];
+			const sessionCancels = [];
+			const inboundErrors = [];
+			let rawPromptLine = "";
+			let pendingModelHangId = null;
+			let activePromptId = null;
+
+			function send(obj) {
+				process.stdout.write(JSON.stringify(obj) + "\\n");
+			}
+
+			process.stdin.on("data", chunk => {
+				buf += chunk;
+				let nl;
+				while ((nl = buf.indexOf("\\n")) >= 0) {
+					const rawLine = buf.slice(0, nl);
+					const line = rawLine.trim();
+					buf = buf.slice(nl + 1);
+					if (!line) continue;
+					const msg = JSON.parse(line);
+					if (msg.method === "$/cancel_request") {
+						const rid = msg.params?.requestId;
+						cancelledRequestIds.push(rid);
+						if (rid === pendingModelHangId) {
+							// Send a late response after cancellation to prove ClientSideConnection drops it cleanly.
+							send({ jsonrpc: "2.0", id: rid, result: { late: true } });
+							pendingModelHangId = null;
+						}
+					} else if (msg.method === "session/cancel") {
+						sessionCancels.push(msg.params?.sessionId ?? null);
+						process.stderr.write("CANCELLED:" + String(msg.params?.sessionId ?? "") + "\\n");
+						if (activePromptId !== null) {
+							send({ jsonrpc: "2.0", id: activePromptId, result: { stopReason: "cancelled" } });
+							activePromptId = null;
+						}
+					} else if (msg.method === "initialize") {
+						send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "wire-edge" } } });
+					} else if (msg.method === "session/set_model") {
+						modelCalls.push({ idType: typeof msg.id, id: msg.id, params: msg.params });
+						if (msg.params?.modelId === "hang-model") {
+							pendingModelHangId = msg.id;
+						} else if (msg.params?.modelId === "bad-model") {
+							send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "Unknown model" } });
+						} else {
+							send({ jsonrpc: "2.0", id: msg.id, result: { activeModel: msg.params?.modelId } });
+						}
+					} else if (msg.method === "session/prompt") {
+						rawPromptLine = rawLine;
+						const text = msg.params?.prompt?.[0]?.text ?? "";
+						if (text === "hold-open") {
+							activePromptId = msg.id;
+							send({
+								jsonrpc: "2.0",
+								method: "session/update",
+								params: {
+									sessionId: msg.params.sessionId,
+									update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "holding" } },
+								},
+							});
+						} else {
+							const reqId = nextInboundId++;
+							send({ jsonrpc: "2.0", id: reqId, method: "fs/read_text_file", params: { sessionId: msg.params.sessionId, path: "/etc/hosts" } });
+							activePromptId = msg.id;
+						}
+					} else if (msg.method === "session/set_mode") {
+						send({
+							jsonrpc: "2.0",
+							id: msg.id,
+							result: {
+								modelCalls,
+								cancelledRequestIds,
+								sessionCancels,
+								inboundErrors,
+								escapedLineBreakers:
+									rawPromptLine.includes("\\\\u2028") &&
+									rawPromptLine.includes("\\\\u2029") &&
+									rawPromptLine.includes("\\\\u0085"),
+							},
+						});
+					} else if (msg.id !== undefined && msg.error) {
+						inboundErrors.push({ id: msg.id, code: msg.error.code });
+						if (activePromptId !== null) {
+							send({ jsonrpc: "2.0", id: activePromptId, result: { stopReason: "end_turn" } });
+							activePromptId = null;
+						}
+					}
+				}
+			});
+		`;
+
+		const client = spawnInlineScript(script, []);
+		try {
+			await client.initialize();
+
+			// Legacy session/set_model roundtrip + RPC error mapping.
+			expect(await client.setSessionModel({ sessionId: "s-1", modelId: "claude-opus" })).toEqual({
+				activeModel: "claude-opus",
+			});
+			let modelErr: unknown;
+			try {
+				await client.setSessionModel({ sessionId: "s-1", modelId: "bad-model" });
+			} catch (err) {
+				modelErr = err;
+			}
+			expect(modelErr instanceof AcpRpcError).toBe(true);
+			expect((modelErr as AcpRpcError).code).toBe(-32602);
+
+			// Aborting a hung legacy session/set_model sends $/cancel_request with { requestId } and survives late reply.
+			let hangErr: unknown;
+			try {
+				await client.setSessionModel({ sessionId: "s-1", modelId: "hang-model" }, AbortSignal.timeout(30));
+			} catch (err) {
+				hangErr = err;
+			}
+			expect(hangErr instanceof AcpRpcError).toBe(false);
+			expect((hangErr as Error).message).toMatch(/aborted/);
+
+			// Line-breaker escaping on outbound frames + inbound unsupported method returns -32601.
+			const promptRes = await client.prompt({
+				sessionId: "s-1",
+				prompt: [{ type: "text", text: "a\u2028b\u2029c\u0085d" }],
+			});
+			expect(promptRes.stopReason).toBe("end_turn");
+
+			const stats = (await client.setSessionMode({ sessionId: "s-1", modeId: "stats" })) as {
+				modelCalls: Array<{ idType: string; id: number; params: { sessionId: string; modelId: string } }>;
+				cancelledRequestIds: number[];
+				inboundErrors: Array<{ id: number; code: number }>;
+				escapedLineBreakers: boolean;
+			};
+			expect(stats.modelCalls.map(c => c.params)).toEqual([
+				{ sessionId: "s-1", modelId: "claude-opus" },
+				{ sessionId: "s-1", modelId: "bad-model" },
+				{ sessionId: "s-1", modelId: "hang-model" },
+			]);
+			expect(stats.modelCalls.every(c => c.idType === "number")).toBe(true);
+			expect(stats.cancelledRequestIds).toEqual([stats.modelCalls[2]!.id]);
+			expect(stats.inboundErrors).toEqual([{ id: 900, code: -32601 }]);
+			expect(stats.escapedLineBreakers).toBe(true);
+
+			// Active prompt cancellation during graceful close().
+			const holding = Promise.withResolvers<void>();
+			client.onSessionUpdate(n => {
+				const update = n.update as SessionUpdateChunk;
+				if (
+					update.sessionUpdate === "agent_message_chunk" &&
+					update.content &&
+					"text" in update.content &&
+					update.content.text === "holding"
+				) {
+					holding.resolve();
+				}
+			});
+			const openPrompt = client.prompt({
+				sessionId: "s-1",
+				prompt: [{ type: "text", text: "hold-open" }],
+			});
+			void openPrompt.catch(() => undefined);
+			await holding.promise;
+			await client.close();
+			expect(client.isClosed).toBe(true);
+			expect(client.stderrTail()).toContain("CANCELLED:s-1");
+		} finally {
+			await client.close();
+		}
+
+		// 2. Fast-exiting child writes a response and immediately closes stdout: buffered response must still drain.
+		const fastExitClient = spawnInlineScript(`
+			process.stdin.setEncoding("utf8");
+			process.stdin.once("data", chunk => {
+				const msg = JSON.parse(chunk.trim());
+				process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "fast-exit" } } }) + "\\n", () => {
+					process.exit(0);
+				});
+			});
+		`);
+		try {
+			const init = await fastExitClient.initialize();
+			expect(init.agentInfo?.name).toBe("fast-exit");
+		} finally {
+			await fastExitClient.close();
+		}
+
+		// 3. Non-JSON stdout followed by immediate EOF surfaces the handshake diagnostic error.
+		const bannerOnlyClient = spawnInlineScript(`
+			process.stdout.write("not json at all\\nstill not json\\n", () => process.exit(0));
+		`);
+		try {
+			await expect(bannerOnlyClient.initialize()).rejects.toThrow(
+				/ACP stdout closed before JSON-RPC handshake; non-JSON stdout: not json at all \| still not json/,
+			);
+		} finally {
+			await bannerOnlyClient.close();
+		}
+	});
+
+	test("normalizes non-object JSON-RPC error payloads without coercing hostile shapes and keeps subsequent RPCs working", async () => {
+		const script = `
+			process.stdin.setEncoding("utf8");
+			let buf = "";
+			function send(obj) {
+				process.stdout.write(JSON.stringify(obj) + "\\n");
+			}
+			process.stdin.on("data", chunk => {
+				buf += chunk;
+				let nl;
+				while ((nl = buf.indexOf("\\n")) >= 0) {
+					const line = buf.slice(0, nl).trim();
+					buf = buf.slice(nl + 1);
+					if (!line) continue;
+					const msg = JSON.parse(line);
+					if (msg.method === "initialize") {
+						send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "malformed-err" } } });
+					} else if (msg.method === "session/set_mode") {
+						if (msg.params?.modeId === "hostile-array") {
+							send({ jsonrpc: "2.0", id: msg.id, error: [{ toString: null, valueOf: null }] });
+						} else if (msg.params?.modeId === "literal-string") {
+							send({ jsonrpc: "2.0", id: msg.id, error: "literal failure" });
+						} else if (msg.params?.modeId === "numeric") {
+							send({ jsonrpc: "2.0", id: msg.id, error: 42 });
+						} else {
+							send({ jsonrpc: "2.0", id: msg.id, result: { ok: msg.params?.modeId } });
+						}
+					}
+				}
+			});
+		`;
+
+		const client = spawnInlineScript(script, []);
+		try {
+			await client.initialize();
+
+			for (const [modeId, expectedMessage] of [
+				["hostile-array", "Unknown JSON-RPC error"],
+				["literal-string", "literal failure"],
+				["numeric", "Unknown JSON-RPC error"],
+			] as const) {
+				let caught: unknown;
+				try {
+					await client.setSessionMode({ sessionId: "s-1", modeId });
+				} catch (err) {
+					caught = err;
+				}
+				expect(caught instanceof AcpRpcError).toBe(true);
+				expect((caught as AcpRpcError).code).toBe(-32603);
+				expect((caught as AcpRpcError).message).toBe(expectedMessage);
+
+				// Connection must remain healthy and serve the next RPC after each malformed error.
+				expect(await client.setSessionMode({ sessionId: "s-1", modeId: `after-${modeId}` })).toEqual({
+					ok: `after-${modeId}`,
+				});
+			}
+		} finally {
+			await client.close();
+		}
+	});
+
+	test("removes drain and close listeners after repeated backpressure cycles without leaking", async () => {
+		type AnyListener = ((...args: never[]) => void) | (() => void) | ((err: Error) => void);
+		const createMockStreams = (writeMode: () => "backpressure" | "sync-error") => {
+			const listeners = new Map<string, Set<AnyListener>>();
+			const onceFlags = new WeakSet<AnyListener>();
+			let writeWaiter = Promise.withResolvers<void>();
+			const add = (event: string, fn: AnyListener, once: boolean) => {
+				let set = listeners.get(event);
+				if (!set) {
+					set = new Set();
+					listeners.set(event, set);
+				}
+				if (once) onceFlags.add(fn);
+				set.add(fn);
+			};
+			const remove = (event: string, fn: AnyListener) => {
+				listeners.get(event)?.delete(fn);
+			};
+			const emit = (event: string) => {
+				const set = listeners.get(event);
+				if (!set) return;
+				for (const fn of [...set]) {
+					if (onceFlags.has(fn)) set.delete(fn);
+					(fn as () => void)();
+				}
+			};
+			const listenerCount = (event: string) => listeners.get(event)?.size ?? 0;
+			const waitWrite = async () => {
+				await writeWaiter.promise;
+				writeWaiter = Promise.withResolvers<void>();
+			};
+
+			const input: ReadableStreamLike = {
+				on() {
+					return this;
+				},
+				once() {
+					return this;
+				},
+			};
+			const output: WritableStreamLike = {
+				write(_chunk, cb) {
+					writeWaiter.resolve();
+					if (writeMode() === "sync-error") {
+						cb?.(new Error("sync write failure"));
+						return false;
+					}
+					return false;
+				},
+				end() {
+					return this;
+				},
+				on(event: string, fn: AnyListener) {
+					add(event, fn, false);
+					return this;
+				},
+				once(event: string, fn: AnyListener) {
+					add(event, fn, true);
+					return this;
+				},
+				removeListener(event: string, fn: AnyListener) {
+					remove(event, fn);
+					return this;
+				},
+			};
+			return { input, output, emit, listenerCount, waitWrite };
+		};
+
+		// 1. Repeated write() => false + drain cycles return both drain and close listener counts to 0.
+		const drainMock = createMockStreams(() => "backpressure");
+		const drainTransport = new ChildProcessAcpTransport({ input: drainMock.input, output: drainMock.output });
+		const drainWriter = drainTransport.stream.writable.getWriter();
+		try {
+			expect(drainMock.listenerCount("drain")).toBe(0);
+			expect(drainMock.listenerCount("close")).toBe(0);
+
+			for (let i = 0; i < 20; i++) {
+				const pendingWrite = drainWriter.write({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: `s-${i}` } });
+				await drainMock.waitWrite();
+				expect(drainMock.listenerCount("drain")).toBe(1);
+				expect(drainMock.listenerCount("close")).toBe(1);
+				drainMock.emit("drain");
+				await pendingWrite;
+				expect(drainMock.listenerCount("drain")).toBe(0);
+				expect(drainMock.listenerCount("close")).toBe(0);
+			}
+
+			// Close while draining removes the unused drain listener too.
+			const interruptedWrite = drainWriter.write({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s-close" } });
+			await drainMock.waitWrite();
+			expect(drainMock.listenerCount("drain")).toBe(1);
+			expect(drainMock.listenerCount("close")).toBe(1);
+			drainMock.emit("close");
+			await expect(interruptedWrite).rejects.toThrow(/closed while draining/);
+			expect(drainMock.listenerCount("drain")).toBe(0);
+			expect(drainMock.listenerCount("close")).toBe(0);
+		} finally {
+			drainWriter.releaseLock();
+			drainTransport.close();
+		}
+
+		// 2. Synchronous error callback while returning false never leaves drain/close listeners behind.
+		const errMock = createMockStreams(() => "sync-error");
+		const errTransport = new ChildProcessAcpTransport({ input: errMock.input, output: errMock.output });
+		const errWriter = errTransport.stream.writable.getWriter();
+		try {
+			await expect(
+				errWriter.write({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s-err" } }),
+			).rejects.toThrow(/sync write failure/);
+			expect(errMock.listenerCount("drain")).toBe(0);
+			expect(errMock.listenerCount("close")).toBe(0);
+		} finally {
+			errWriter.releaseLock();
+			errTransport.close();
 		}
 	});
 });

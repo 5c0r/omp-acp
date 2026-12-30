@@ -1,4 +1,15 @@
 import { type ChildProcess, spawn } from "node:child_process";
+import {
+	ClientSideConnection,
+	type ForkSessionRequest as AcpForkSessionRequest,
+	type InitializeRequest as AcpInitializeRequest,
+	type LoadSessionRequest as AcpLoadSessionRequest,
+	type NewSessionRequest as AcpNewSessionRequest,
+	type PromptRequest as AcpPromptRequest,
+	RequestError,
+	type ResumeSessionRequest as AcpResumeSessionRequest,
+	type SetSessionModeRequest as AcpSetSessionModeRequest,
+} from "@oh-my-pi/pi-utils/acp";
 import { isPlainRecord } from "../config/schema";
 import {
 	AcpRpcError,
@@ -15,7 +26,7 @@ import {
 	type RequestPermissionResponse,
 	type SessionNotification,
 } from "./protocol";
-import { NdjsonRpcConnection } from "./rpc";
+import { ChildProcessAcpTransport } from "./stream";
 
 const SECRET_PATTERN = /(Bearer\s+\S+|sk-[A-Za-z0-9_-]{10,}|AIza[0-9A-Za-z_-]{20,})/g;
 const BRIDGED_TOOL_NAME_PATTERN = /^(?:mcp__omp__|mcp_omp_|mcp_ide-tools_|omp__)([A-Za-z0-9_.-]+)$/;
@@ -490,7 +501,8 @@ export interface AcpClientSpawnOptions {
 
 export class AcpSubprocessClient {
 	readonly #child: ChildProcess;
-	readonly #rpc: NdjsonRpcConnection;
+	readonly #transport: ChildProcessAcpTransport;
+	readonly #connection: ClientSideConnection;
 	readonly #stderr = new StderrRingBuffer();
 	readonly #toolTracker = new ToolCallTracker();
 	readonly #diagnostics: string[] = [];
@@ -526,39 +538,58 @@ export class AcpSubprocessClient {
 			this.#stderr.pushChunk(chunk);
 		});
 
-		this.#exitedPromise = new Promise<{ code: number | null; signal: string | null }>(resolve => {
-			let done = false;
-			const finish = (code: number | null, signal: string | null) => {
-				if (done) return;
-				done = true;
-				this.#exited = true;
-				if (child.pid !== undefined) {
-					globalProcessReaper.untrack(child.pid);
-				}
-				resolve({ code, signal });
-			};
-			child.once("exit", (code, signal) => finish(code, signal));
-			child.once("error", err => {
-				this.#spawnError = err;
-				finish(null, null);
-				this.#rpc.close(this.#withStderr(err));
-			});
+		const exitedDeferred = Promise.withResolvers<{ code: number | null; signal: string | null }>();
+		this.#exitedPromise = exitedDeferred.promise;
+		let exitedDone = false;
+		const finishExit = (code: number | null, signal: string | null) => {
+			if (exitedDone) return;
+			exitedDone = true;
+			this.#exited = true;
+			if (child.pid !== undefined) {
+				globalProcessReaper.untrack(child.pid);
+			}
+			exitedDeferred.resolve({ code, signal });
+		};
+		child.once("exit", (code, signal) => finishExit(code, signal));
+		child.once("error", err => {
+			this.#spawnError = err;
+			finishExit(null, null);
+			this.#transport.close(this.#withStderr(err));
 		});
 
 		if (!child.stdout || !child.stdin) {
 			throw new Error(`Failed to attach stdio pipes for ACP subprocess "${options.command}"`);
 		}
 
-		this.#rpc = new NdjsonRpcConnection({
+		this.#transport = new ChildProcessAcpTransport({
 			input: child.stdout,
 			output: child.stdin,
-			onRequest: (method, params) => this.#handleInboundRequest(method, params),
-			onNotification: (method, params) => this.#handleNotification(method, params),
 			onDiagnostic: line => {
 				if (this.#diagnostics.length >= MAX_DIAGNOSTICS) this.#diagnostics.shift();
 				this.#diagnostics.push(line);
 			},
 		});
+
+		this.#connection = new ClientSideConnection(
+			() => ({
+				requestPermission: (params, requestOptions) => {
+					if (requestOptions?.signal?.aborted || !isPlainRecord(params)) {
+						return { outcome: { outcome: "cancelled" } } satisfies RequestPermissionResponse;
+					}
+					const req = params as unknown as RequestPermissionRequest;
+					return evaluatePermissionRequest(
+						req,
+						this.#allowedToolNames,
+						this.#toolTracker,
+						this.#toolTracker.activePrompt,
+					);
+				},
+				sessionUpdate: params => {
+					this.#handleSessionUpdate(params);
+				},
+			}),
+			this.#transport.stream,
+		);
 	}
 
 	get pid(): number | undefined {
@@ -566,9 +597,8 @@ export class AcpSubprocessClient {
 	}
 
 	get isClosed(): boolean {
-		return this.#closed || this.#exited || this.#rpc.isClosed;
+		return this.#closed || this.#exited || this.#transport.isClosed || this.#connection.signal.aborted;
 	}
-
 	get exited(): Promise<{ code: number | null; signal: string | null }> {
 		return this.#exitedPromise;
 	}
@@ -621,6 +651,7 @@ export class AcpSubprocessClient {
 					},
 				},
 			},
+			tagged => this.#connection.initialize(tagged as unknown as AcpInitializeRequest),
 			signal,
 		);
 		const sessionCaps =
@@ -634,15 +665,25 @@ export class AcpSubprocessClient {
 	}
 
 	async authenticate(params: { methodId: string }, signal?: AbortSignal): Promise<unknown> {
-		return this.#call("authenticate", params, signal);
+		return this.#call("authenticate", params, tagged => this.#connection.authenticate(tagged), signal);
 	}
 
 	async newSession(params: NewSessionRequest, signal?: AbortSignal): Promise<NewSessionResponse> {
-		return this.#call<NewSessionResponse>("session/new", params, signal);
+		return this.#call<NewSessionResponse>(
+			"session/new",
+			params,
+			tagged => this.#connection.newSession(tagged as unknown as AcpNewSessionRequest),
+			signal,
+		);
 	}
 
 	async loadSession(params: LoadSessionRequest, signal?: AbortSignal): Promise<LoadSessionResponse> {
-		return this.#call<LoadSessionResponse>("session/load", params, signal);
+		return this.#call<LoadSessionResponse>(
+			"session/load",
+			params,
+			tagged => this.#connection.loadSession(tagged as unknown as AcpLoadSessionRequest),
+			signal,
+		);
 	}
 
 	async resumeSession(params: LoadSessionRequest, signal?: AbortSignal): Promise<LoadSessionResponse> {
@@ -650,7 +691,12 @@ export class AcpSubprocessClient {
 			throw new AcpRpcError(-32601, "Agent does not advertise sessionCapabilities.resume");
 		}
 		try {
-			return await this.#call<LoadSessionResponse>("session/resume", params, signal);
+			return await this.#call<LoadSessionResponse>(
+				"session/resume",
+				params,
+				tagged => this.#connection.resumeSession(tagged as unknown as AcpResumeSessionRequest),
+				signal,
+			);
 		} catch (error) {
 			if (error instanceof AcpRpcError && error.code === -32601) {
 				this.#supportsSessionResume = false;
@@ -664,7 +710,12 @@ export class AcpSubprocessClient {
 			throw new AcpRpcError(-32601, "Agent does not advertise sessionCapabilities.fork");
 		}
 		try {
-			return await this.#call<NewSessionResponse>("session/fork", params, signal);
+			return await this.#call<NewSessionResponse>(
+				"session/fork",
+				params,
+				tagged => this.#connection.unstable_forkSession(tagged as unknown as AcpForkSessionRequest),
+				signal,
+			);
 		} catch (error) {
 			if (error instanceof AcpRpcError && error.code === -32601) {
 				this.#supportsSessionFork = false;
@@ -694,7 +745,12 @@ export class AcpSubprocessClient {
 			: undefined;
 		timer?.unref?.();
 		try {
-			await this.#call("session/close", params, controller.signal);
+			await this.#call(
+				"session/close",
+				params,
+				tagged => this.#connection.closeSession(tagged),
+				controller.signal,
+			);
 			return true;
 		} catch (error) {
 			if (error instanceof AcpRpcError) {
@@ -719,32 +775,48 @@ export class AcpSubprocessClient {
 	}
 
 	async setSessionMode(params: { sessionId: string; modeId: string }, signal?: AbortSignal): Promise<unknown> {
-		return this.#call("session/set_mode", params, signal);
+		return this.#call("session/set_mode", params, tagged => this.#connection.setSessionMode(tagged), signal);
 	}
 
 	async setSessionConfigOption(
 		params: { sessionId: string; configId: string; value: string | boolean },
 		signal?: AbortSignal,
 	): Promise<unknown> {
-		return this.#call("session/set_config_option", params, signal);
+		return this.#call(
+			"session/set_config_option",
+			params,
+			tagged => this.#connection.setSessionConfigOption(tagged),
+			signal,
+		);
 	}
 
 	async setSessionModel(params: { sessionId: string; modelId: string }, signal?: AbortSignal): Promise<unknown> {
-		return this.#call("session/set_model", params, signal);
+		return this.#call(
+			"session/set_model",
+			params,
+			tagged => this.#connection.setSessionMode(tagged as unknown as AcpSetSessionModeRequest),
+			signal,
+			{ method: "session/set_model", params: { sessionId: params.sessionId, modelId: params.modelId } },
+		);
 	}
 
 	async prompt(params: { sessionId: string; prompt: ContentBlock[] }, signal?: AbortSignal): Promise<PromptResponse> {
 		const scope = this.#toolTracker.beginPrompt(params.sessionId);
 		try {
-			return await this.#call<PromptResponse>("session/prompt", params, signal);
+			return await this.#call<PromptResponse>(
+				"session/prompt",
+				params,
+				tagged => this.#connection.prompt(tagged as unknown as AcpPromptRequest),
+				signal,
+			);
 		} finally {
 			this.#toolTracker.endPrompt(scope);
 		}
 	}
 
 	async cancel(params: { sessionId: string }): Promise<void> {
-		if (this.#rpc.isClosed) return;
-		await this.#rpc.notify("session/cancel", params);
+		if (this.#transport.isClosed || this.#connection.signal.aborted) return;
+		await this.#connection.cancel(params);
 	}
 
 	async close(activeSessionId?: string): Promise<void> {
@@ -756,14 +828,14 @@ export class AcpSubprocessClient {
 
 		const sessionToCancel = activeSessionId ?? this.#toolTracker.activePrompt?.sessionId;
 		this.#toolTracker.clear();
-		if (sessionToCancel && !this.#exited && !this.#rpc.isClosed) {
+		if (sessionToCancel && !this.#exited && !this.#transport.isClosed && !this.#connection.signal.aborted) {
 			await waitWithTimeout(
 				this.cancel({ sessionId: sessionToCancel }).catch(() => undefined),
 				200,
 			);
 		}
 
-		this.#rpc.close(new Error("ACP client closed"));
+		this.#transport.close(new Error("ACP client closed"));
 		try {
 			this.#child.stdin?.end();
 		} catch {
@@ -787,12 +859,42 @@ export class AcpSubprocessClient {
 		}
 	}
 
-	async #call<T>(method: string, params: unknown, signal?: AbortSignal): Promise<T> {
+	async #call<T, P extends object = object>(
+		method: string,
+		params: P,
+		invoke: (taggedParams: P) => Promise<unknown>,
+		signal?: AbortSignal,
+		rewrite?: { method: string; params: unknown },
+	): Promise<T> {
 		if (this.#spawnError) {
 			throw this.#withStderr(this.#spawnError);
 		}
+		if (this.#closed || this.#transport.isClosed || this.#connection.signal.aborted) {
+			throw this.#enrichError(new Error(`ACP RPC connection is closed (method: ${method})`));
+		}
+		if (signal?.aborted) {
+			throw new Error(`ACP RPC request aborted before send (${method})`);
+		}
+
+		const { tracker, taggedParams } = this.#transport.prepareOutbound(method, params, rewrite);
+		const rpcPromise = invoke(taggedParams);
+		let abortPromise: Promise<never> | undefined;
+		let onAbort: (() => void) | undefined;
+
+		if (signal) {
+			const abortDeferred = Promise.withResolvers<never>();
+			abortPromise = abortDeferred.promise;
+			void rpcPromise.catch(() => undefined);
+			onAbort = () => {
+				if (tracker.settled || tracker.aborted) return;
+				this.#transport.cancelOutbound(tracker);
+				abortDeferred.reject(new Error(`ACP RPC request aborted (${method})`));
+			};
+			signal.addEventListener("abort", onAbort, { once: true });
+		}
+
 		try {
-			return await this.#rpc.request<T>(method, params, signal);
+			return (await (abortPromise ? Promise.race([rpcPromise, abortPromise]) : rpcPromise)) as T;
 		} catch (error) {
 			// Give stderr and async spawn errors a brief drain when the child dies during a request.
 			if (!this.#exited && !signal?.aborted) {
@@ -802,10 +904,19 @@ export class AcpSubprocessClient {
 				throw this.#withStderr(this.#spawnError);
 			}
 			throw this.#enrichError(error);
+		} finally {
+			tracker.settled = true;
+			if (signal && onAbort) {
+				signal.removeEventListener("abort", onAbort);
+			}
 		}
 	}
 
 	#enrichError(error: unknown): Error {
+		if (error instanceof RequestError) {
+			const code = typeof error.code === "number" ? error.code : -32603;
+			error = new AcpRpcError(code, error.message, error.data);
+		}
 		if (error instanceof AcpRpcError) {
 			if (error.code === -32000 || error.code === -32603) {
 				const tail = this.#stderr.formatTail();
@@ -815,7 +926,10 @@ export class AcpSubprocessClient {
 			}
 			return error;
 		}
-		const err = error instanceof Error ? error : new Error(String(error));
+		let err = error instanceof Error ? error : new Error(String(error));
+		if (err.message === "Connection closed" && this.#transport.closeError) {
+			err = this.#transport.closeError;
+		}
 		return this.#withStderr(err);
 	}
 
@@ -831,19 +945,8 @@ export class AcpSubprocessClient {
 		return wrapped;
 	}
 
-	async #handleInboundRequest(method: string, params: unknown): Promise<unknown> {
-		if (method === "session/request_permission") {
-			if (!isPlainRecord(params)) {
-				return { outcome: { outcome: "cancelled" } } satisfies RequestPermissionResponse;
-			}
-			const req = params as unknown as RequestPermissionRequest;
-			return evaluatePermissionRequest(req, this.#allowedToolNames, this.#toolTracker, this.#toolTracker.activePrompt);
-		}
-		throw new AcpRpcError(-32601, `Unsupported client RPC method: ${method}`);
-	}
-
-	#handleNotification(method: string, params: unknown): void {
-		if (method !== "session/update" || !isPlainRecord(params)) return;
+	#handleSessionUpdate(params: unknown): void {
+		if (!isPlainRecord(params)) return;
 		if (typeof params.sessionId !== "string" || !isPlainRecord(params.update)) return;
 		const notification = params as unknown as SessionNotification;
 		const update = notification.update;

@@ -210,6 +210,7 @@ Use a local link **instead of** the GitHub installation. Keep the checkout in pl
 ```sh
 git clone https://github.com/5c0r/omp-acp.git
 cd omp-acp
+bun install --frozen-lockfile  # standalone tests use the same ACP client OMP provides at runtime
 omp plugin link "$PWD"
 bun test
 bun run typecheck  # requires tsc on PATH
