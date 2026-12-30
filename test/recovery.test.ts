@@ -147,6 +147,29 @@ function makeSetup(
 }
 
 describe("ACP session recovery regressions", () => {
+	test("fits accumulated tool history on the wire and sends only the next delta", async () => {
+		const setup = makeSetup("adaptive-replay", {}, { maxReplayBytes: 512 });
+		const result: Message = {
+			role: "toolResult", toolName: "read", toolCallId: "old", isError: false, timestamp: 1,
+			content: [{ type: "text", text: "old output".repeat(100) }],
+		};
+		const question: Message = { role: "user", content: "question", timestamp: 2 };
+		const next: Message = { role: "user", content: "NEXT", timestamp: 3 };
+		// A trailing result is pending, not history. Never shorten it to fit.
+		expect((await setup.send("pending", [result, question])).stopReason).toBe("error");
+		const reply = await setup.send("warm", [next]);
+		const history = [result, reply, question];
+		const answer = await setup.send("cold", history);
+		expect(answer.stopReason).toBe("stop");
+		expect((await setup.send("cold", [...history, answer, next])).stopReason).toBe("stop");
+
+		const prompts = (await readRpcLog(setup.rpcLogPath)).filter(entry => entry.method === "session/prompt");
+		expect(prompts).toHaveLength(3);
+		expect(promptText(prompts[1])).toContain("[... omitted]");
+		expect(promptText(prompts[1])).toContain("question");
+		expect(promptText(prompts[2])).toBe("NEXT");
+	});
+
 	test("prefers session/resume after idle closeActiveProcess without replaying history or seeding", async () => {
 		const setup = makeSetup("resume-idle", {
 			agentCapabilities: { loadSession: true, sessionCapabilities: { close: {}, resume: {} } },

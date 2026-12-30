@@ -189,6 +189,8 @@ If an edit fails with a stale hashline tag, have the model read the file again a
 
 When a server cannot resume or load a session, the extension may send the conversation history to a new session. This can consume input tokens. If replay exceeds `maxReplayBytes`, compact the conversation or start a new one. The replay limit counts UTF-8 bytes, not model tokens.
 
+If a replay would exceed `maxReplayBytes`, the extension shortens historical tool arguments and result text, oldest first, and marks each cut with `[... omitted]`. It stops as soon as the replay fits. This doesn't shorten your messages, inline instructions, or pending tool results. If those alone are too large, shorten the input or tool output instead.
+
 ## Update or remove
 
 ```sh

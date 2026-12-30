@@ -20,7 +20,6 @@ import type { AcpDiagnostics } from "../diagnostics";
 import type { AcpServerConfig, AcpServerMetadata, EffortMapping, ModelSelectorStrategy } from "../types";
 import { compilePromptCloak, type PromptCloakMatcher } from "./prompt-cloak";
 import {
-	assertReplayBudget,
 	buildBridgeSystemPrompt,
 	buildLateToolResultBlocks,
 	buildReplayBlocks,
@@ -1462,8 +1461,8 @@ export class AcpSessionHost implements ProviderSessionState {
 		const prompt = buildReplayBlocks(
 			messages,
 			opened.consumedSystemPrompt ? undefined : systemPrompt,
+			this.#config.maxReplayBytes,
 		);
-		assertReplayBudget(prompt, this.#config.maxReplayBytes);
 		return { bridge, prompt };
 	}
 

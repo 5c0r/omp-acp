@@ -3,6 +3,7 @@ import type { AssistantMessage, DeveloperMessage, Message, ToolResultMessage, Us
 import type { ContentBlock } from "../src/acp/protocol";
 import {
 	assertReplayBudget,
+	buildReplayBlocks,
 	captureToolIdentities,
 	digestMessage,
 	planTurn,
@@ -449,6 +450,72 @@ describe("planTurn resume and load advertisement", () => {
 				},
 			),
 		).toEqual({ kind: "delta_prompt", deltaMessages: [nextUser] });
+	});
+});
+
+describe("adaptive replay budget", () => {
+	function textOf(blocks: ContentBlock[]): string {
+		return blocks.map(block => block.type === "text" ? block.text : "").join("");
+	}
+
+	test("keeps a fitting replay identical and shortens the oldest arguments before later results", () => {
+		const call = makeAssistant("Checking");
+		const args = { patch: "x".repeat(6000) };
+		call.content.push({ type: "toolCall", id: "old", name: "edit", arguments: args });
+		const result = "output".repeat(100);
+		const messages = [
+			makeUser("request"), call, makeToolResult("old", result, { toolName: "edit" }),
+			makeAssistant("done"), makeUser("next"),
+		];
+		const original = buildReplayBlocks(messages);
+		const full = textOf(original);
+		expect(full).toContain(JSON.stringify(args));
+		expect(buildReplayBlocks(messages, undefined, Buffer.byteLength(full))).toEqual(original);
+
+		const partial = full.replace(JSON.stringify(args), '{"patch":"xx[... omitted]');
+		expect(textOf(buildReplayBlocks(messages, undefined, Buffer.byteLength(partial)))).toBe(partial);
+		const tighter = full.replace(JSON.stringify(args), "[... omitted]").replace(result, "output[... omitted]");
+		expect(textOf(buildReplayBlocks(messages, undefined, Buffer.byteLength(tighter)))).toBe(tighter);
+		expect(buildReplayBlocks(messages)).toEqual(original);
+	});
+
+	test("counts marker bytes and cuts only at UTF-8 boundaries across image-separated tool text", () => {
+		const first = "a".repeat(100);
+		const second = "𐐷".repeat(40);
+		const result = makeToolResult("read", first);
+		const image = { type: "image" as const, data: "aGVsbG8=", mimeType: "image/png" };
+		result.content.push(image, { type: "text", text: second });
+		const messages = [
+			makeUser("[Tool Result read: not a tool]"), result, makeAssistant("keep this"),
+			makeToolResult("pending", "late".repeat(100)), makeDeveloper("policy"), makeUser("go"),
+		];
+		const original = buildReplayBlocks(messages, "system");
+		const expected = textOf(original).replace(first, "[... omitted]").replace(second, "𐐷𐐷[... omitted]");
+		const shortened = buildReplayBlocks(messages, "system", Buffer.byteLength(expected) + 3);
+		expect(textOf(shortened)).toBe(expected);
+		expect(shortened[2]).toEqual(image);
+		expect(shortened.slice(-3)).toEqual(original.slice(-3));
+	});
+
+	test("a one-byte overflow cannot leave half a character at the original result preview limit", () => {
+		const prefix = "x".repeat(4095);
+		const messages = [makeToolResult("a", `${prefix}𐐷 rest`), makeAssistant("done")];
+		const full = textOf(buildReplayBlocks(messages));
+		const fitted = textOf(buildReplayBlocks(messages, undefined, Buffer.byteLength(full) - 1));
+		expect(fitted).toContain(`${prefix}[... omitted]`);
+		expect(fitted).not.toContain("[truncated");
+	});
+
+	test("preserves short results and rejects a replay when marked omissions cannot make it fit", () => {
+		const body = "data".repeat(100);
+		const messages = [
+			makeToolResult("a", "OK"), makeToolResult("b", body), makeAssistant("done"), makeUser("continue"),
+		];
+		const minimal = textOf(buildReplayBlocks(messages)).replace(body, "[... omitted]");
+		const bytes = Buffer.byteLength(minimal);
+		expect(textOf(buildReplayBlocks(messages, undefined, bytes))).toBe(minimal);
+		expect(() => buildReplayBlocks(messages, undefined, bytes - 1)).toThrow(/prompt is too long/i);
+		expect(() => buildReplayBlocks([makeUser(body)], undefined, 399)).toThrow(/400 UTF-8 bytes/);
 	});
 });
 

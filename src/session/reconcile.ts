@@ -304,16 +304,19 @@ export function planTurn(
 	return { kind: "fresh_replay", messages };
 }
 
-export function assertReplayBudget(blocks: readonly ContentBlock[], maxReplayBytes?: number): void {
-	if (maxReplayBytes === undefined) {
-		return;
-	}
+function replayTextBytes(blocks: readonly ContentBlock[]): number {
 	let totalBytes = 0;
 	for (const block of blocks) {
 		if (block.type === "text") {
 			totalBytes += Buffer.byteLength(block.text, "utf8");
 		}
 	}
+	return totalBytes;
+}
+
+export function assertReplayBudget(blocks: readonly ContentBlock[], maxReplayBytes?: number): void {
+	if (maxReplayBytes === undefined) return;
+	const totalBytes = replayTextBytes(blocks);
 	if (totalBytes > maxReplayBytes) {
 		throw new Error(
 			`ACP replay prompt is too long (${totalBytes} UTF-8 bytes exceeds maxReplayBytes limit of ${maxReplayBytes}); compact the session or start a new session to continue.`,
@@ -367,9 +370,30 @@ function formatUserContentAsHistoryText(content: string | readonly UserContentBl
 	return parts.join("\n");
 }
 
-function truncateText(text: string, maxChars: number): string {
-	if (text.length <= maxChars) return text;
-	return `${text.slice(0, maxChars)}… [truncated ${text.length - maxChars} chars]`;
+const OMISSION = "[... omitted]";
+const OMISSION_BYTES = Buffer.byteLength(OMISSION, "utf8");
+type ReplayOverflow = { excessBytes: number };
+
+// The first pass preserves the existing preview. On overflow, spend the
+// required savings on the oldest tool payloads first, including marker bytes.
+function toolPreview(text: string, maxChars: number, budget?: ReplayOverflow): string {
+	const preview = text.length <= maxChars
+		? text
+		: `${text.slice(0, maxChars)}… [truncated ${text.length - maxChars} chars]`;
+	if (!budget || budget.excessBytes === 0) return preview;
+	const savings = Buffer.byteLength(preview, "utf8") - OMISSION_BYTES;
+	if (savings <= 0) return preview;
+
+	const keepBytes = savings - budget.excessBytes;
+	budget.excessBytes = Math.max(0, budget.excessBytes - savings);
+	if (keepBytes <= 0) return OMISSION;
+
+	// Only one payload can need a partial cut. Neither the byte budget nor
+	// the original UTF-16 preview boundary may split a code point.
+	const { read } = new TextEncoder().encodeInto(text, new Uint8Array(keepBytes));
+	let end = Math.min(read, maxChars);
+	if (end < read && (text.codePointAt(end - 1) ?? 0) > 0xffff) end--;
+	return text.slice(0, end) + OMISSION;
 }
 
 function flushReplayText(blocks: ContentBlock[], text: string[]): void {
@@ -383,6 +407,7 @@ function appendReplayContent(
 	text: string[],
 	content: Message["content"],
 	remainingText = Infinity,
+	budget?: ReplayOverflow,
 ): void {
 	if (typeof content === "string") {
 		text.push(content);
@@ -392,7 +417,7 @@ function appendReplayContent(
 		switch (part.type) {
 			case "text":
 				if (part.text.length === 0 || remainingText < 0) break;
-				text.push(truncateText(part.text, remainingText));
+				text.push(remainingText === Infinity ? part.text : toolPreview(part.text, remainingText, budget));
 				remainingText = part.text.length > remainingText ? -1 : remainingText - part.text.length;
 				break;
 			case "image":
@@ -406,7 +431,7 @@ function appendReplayContent(
 				text.push(`[Video attachment: ${part.videoId}]`);
 				break;
 			case "toolCall":
-				text.push(`[Tool Call ${part.name}(${JSON.stringify(part.arguments)})]`);
+				text.push(`[Tool Call ${part.name}(${toolPreview(JSON.stringify(part.arguments), Infinity, budget)})]`);
 				break;
 			// Don't replay raw or redacted reasoning.
 		}
@@ -416,6 +441,7 @@ function appendReplayContent(
 export function buildReplayBlocks(
 	messages: readonly Message[],
 	systemInstructionsToPrepend?: string,
+	maxReplayBytes?: number,
 ): ContentBlock[] {
 	const blocks: ContentBlock[] = [];
 	if (systemInstructionsToPrepend && systemInstructionsToPrepend.trim().length > 0) {
@@ -440,24 +466,27 @@ export function buildReplayBlocks(
 	let historyEnd = splitIndex;
 	while (historyEnd > 0 && messages[historyEnd - 1]!.role === "toolResult") historyEnd--;
 
-	if (historyEnd > 0) {
+	function appendHistory(target: ContentBlock[], budget?: ReplayOverflow): void {
 		const text = ["<conversation_history>"];
 		for (let i = 0; i < historyEnd; i++) {
 			const message = messages[i]!;
 			if (message.role === "toolResult") {
 				text.push(`[Tool Result ${message.toolName}${message.isError ? " (error)" : ""}:`);
-				appendReplayContent(blocks, text, message.content, MAX_HISTORY_TOOL_RESULT_CHARS);
+				appendReplayContent(target, text, message.content, MAX_HISTORY_TOOL_RESULT_CHARS, budget);
 				text.push("]");
 			} else {
 				const role = message.role === "user" ? "User" : message.role === "developer" ? "Developer" : "Assistant";
 				text.push(`[${role}]`);
-				appendReplayContent(blocks, text, message.content);
+				appendReplayContent(target, text, message.content, Infinity, budget);
 			}
 			text.push("");
 		}
 		text.push("</conversation_history>");
-		flushReplayText(blocks, text);
+		flushReplayText(target, text);
 	}
+
+	const historyStartBlock = blocks.length;
+	if (historyEnd > 0) appendHistory(blocks);
 
 	if (historyEnd < splitIndex) {
 		blocks.push(...buildLateToolResultBlocks(messages.slice(historyEnd, splitIndex) as ToolResultMessage[], []));
@@ -476,6 +505,21 @@ export function buildReplayBlocks(
 		blocks.push({ type: "text", text: "Continue from the conversation state above." });
 	}
 
+	if (maxReplayBytes === undefined) return blocks;
+	const excessBytes = replayTextBytes(blocks) - maxReplayBytes;
+	if (excessBytes <= 0) return blocks;
+
+	if (historyEnd > 0) {
+		const shortened: ContentBlock[] = [];
+		const budget = { excessBytes };
+		appendHistory(shortened, budget);
+		// Trimming changes only text, never the number or order of image/text
+		// blocks. Keep the original error size if even the minimal replay fails.
+		if (budget.excessBytes === 0) {
+			for (let i = 0; i < shortened.length; i++) blocks[historyStartBlock + i] = shortened[i]!;
+		}
+	}
+	assertReplayBudget(blocks, maxReplayBytes);
 	return blocks;
 }
 
