@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { AssistantMessage, AssistantMessageEventStream, Message, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AssistantMessageEventStream, Message, ProviderSessionState, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { createAcpStreamSimple } from "../src/provider/stream";
 import type { AcpSessionHost } from "../src/session/host";
 import { type AcpServerConfig, defaultCalculateCost, type HostBindings } from "../src/types";
@@ -23,7 +23,7 @@ interface RecoverySetup {
 	rpcLogPath: string;
 	stateMap: Map<string, ProviderSessionState>;
 	hosts: AcpSessionHost[];
-	send: (sessionId: string, messages: Message[], systemPrompt?: string[]) => Promise<AssistantMessage>;
+	send: (sessionId: string, messages: Message[], systemPrompt?: string[], options?: SimpleStreamOptions) => Promise<AssistantMessage>;
 }
 
 let tmpRoot = "";
@@ -135,12 +135,12 @@ function makeSetup(
 		rpcLogPath,
 		stateMap,
 		hosts,
-		send: (sessionId: string, messages: Message[], systemPrompt: string[] = []) =>
+		send: (sessionId, messages, systemPrompt = [], options) =>
 			collectStream(
 				streamSimple(
 					model,
 					{ systemPrompt, messages },
-					{ sessionId, cwd: tmpRoot, providerSessionState: stateMap },
+					{ sessionId, cwd: tmpRoot, providerSessionState: stateMap, ...options },
 				),
 			),
 	};
@@ -497,7 +497,121 @@ describe("ACP session recovery regressions", () => {
 		expect(log.filter((entry) => entry.method === "session/prompt")).toHaveLength(2);
 	});
 
-	test("rejects oversize cold history before dispatching session/prompt", async () => {
+	test("asks OMP to compact cold history, not warm deltas, and accepts a shorter retry", async () => {
+		const setup = makeSetup("cold-recovery", {}, {
+			maxReplayBytes: 188_000,
+			sessionMeta: { systemPrompt: { append: "{systemPrompt}" } },
+		});
+		const history: Message[] = [];
+		for (let i = 0; i < 3; i++) {
+			history.push({ role: "user", content: "界".repeat(24_000), timestamp: i });
+			const reply = await setup.send("parent", history);
+			expect(reply.stopReason).toBe("stop");
+			history.push(reply);
+		}
+		const host = setup.hosts[0]!;
+		await host.closeActiveProcess();
+		const next: Message = { role: "user", content: "KEEP_LATEST", timestamp: 4 };
+		const rejected = await setup.send("parent", [...history, next]);
+		expect(rejected.stopReason).toBe("error");
+		expect(rejected.errorRequiresCompaction).toBe(true);
+		expect(rejected.errorMessage).toMatch(/prompt is too long.*188000/);
+		expect(rejected.errorMessage).not.toContain("界");
+		expect(host.hasLiveProcess).toBe(false);
+		expect(host.activeSessionId).toBeUndefined();
+		const beforeRetry = await readRpcLog(setup.rpcLogPath);
+		expect(beforeRetry.filter(entry => entry.method === "initialize")).toHaveLength(1);
+		expect(beforeRetry.filter(entry => entry.method === "session/new")).toHaveLength(1);
+		expect(beforeRetry.filter(entry => entry.method === "session/prompt")).toHaveLength(3);
+
+		// OMP owns the rewrite and retry. The provider must not replay the failed input itself.
+		const summary: Message = { role: "user", content: "SHORT_SUMMARY", timestamp: 3 };
+		const retry = await setup.send("parent", [summary, next]);
+		expect(retry.stopReason).toBe("stop");
+		expect(retry.errorRequiresCompaction).toBeUndefined();
+		const prompts = (await readRpcLog(setup.rpcLogPath)).filter(entry => entry.method === "session/prompt");
+		expect(prompts).toHaveLength(4);
+		expect(promptText(prompts[3])).toBe("SHORT_SUMMARY\nKEEP_LATEST");
+	});
+
+	test("tries a supported resume before applying the budget to a replay fallback", async () => {
+		const setup = makeSetup("budget-resume", {
+			agentCapabilities: { sessionCapabilities: { resume: {} } },
+		}, { maxReplayBytes: 512, sessionMeta: { policy: "{systemPrompt}" } });
+		const big: Message = { role: "user", content: "x".repeat(512), timestamp: 1 };
+		const first = await setup.send("parent", [big]);
+		const host = setup.hosts[0]!;
+		await host.closeActiveProcess();
+		const messages: Message[] = [big, first, { role: "user", content: "DELTA", timestamp: 2 }];
+		const resumed = await setup.send("parent", messages);
+		expect(resumed.stopReason).toBe("stop");
+		await host.closeActiveProcess();
+		await writeOverride(setup.overridePath, { resumeError: { code: -32601, message: "unsupported" } });
+		const fallback = await setup.send("parent", [...messages, resumed, { role: "user", content: "NEXT", timestamp: 3 }]);
+		expect(fallback.errorRequiresCompaction).toBe(true);
+		expect(host.hasLiveProcess).toBe(false);
+		const log = await readRpcLog(setup.rpcLogPath);
+		expect(log.filter(entry => entry.method === "session/resume")).toHaveLength(2);
+		expect(log.filter(entry => entry.method === "session/new")).toHaveLength(1);
+		expect(log.filter(entry => entry.method === "session/prompt").map(promptText)).toEqual([big.content, "DELTA"]);
+	});
+
+	test("a child can request compaction; a forked summary can resize without disturbing its parent", async () => {
+		const setup = makeSetup("cold-fork", {}, { maxReplayBytes: 512 });
+		const first: Message = { role: "user", content: "PARENT", timestamp: 1 };
+		const reply = await setup.send("parent", [first]);
+		const parent = setup.hosts[0]!;
+		const next: Message = { role: "user", content: "NEXT", timestamp: 3 };
+		const big: Message = { role: "user", content: "x".repeat(600), timestamp: 2 };
+		const child = await setup.send("child", [big, reply, next], [], {
+			cursorRole: "fork",
+			parentSessionId: "parent",
+			parentProviderSessionState: setup.stateMap,
+			providerSessionState: new Map(),
+		});
+		expect(child.errorRequiresCompaction).toBe(true);
+		const side = await setup.send("probe", [big, reply, next], [], {
+			parentSessionId: "parent",
+			parentProviderSessionState: setup.stateMap,
+		});
+		expect(side.stopReason).toBe("error");
+		expect(side.errorRequiresCompaction).toBeUndefined();
+		// OMP sends summary windows as a single user message with the live session's id and map.
+		const summary = await setup.send("parent", [big], [], { cursorRole: "fork" });
+		expect(summary.errorMessage).toMatch(/prompt is too long/);
+		expect(summary.errorRequiresCompaction).toBeUndefined();
+		expect(parent.hasLiveProcess).toBe(true);
+		expect((await setup.send("parent", [first, reply, next])).stopReason).toBe("stop");
+		const log = await readRpcLog(setup.rpcLogPath);
+		expect(log.filter(entry => entry.method === "initialize")).toHaveLength(1);
+		expect(log.filter(entry => entry.method === "session/new")).toHaveLength(1);
+		expect(promptText(log.filter(entry => entry.method === "session/prompt").at(-1))).toBe("NEXT");
+	});
+
+	test("rechecks the inline policy before a metadata fallback and counts pending tool output", async () => {
+		const config = { maxReplayBytes: 512, sessionMeta: { policy: "{systemPrompt}" } };
+		const setup = makeSetup("cold-meta", { rejectMeta: true }, config);
+		const input: Message = { role: "user", content: "x".repeat(512), timestamp: 1 };
+		const rejected = await setup.send("metadata", [input]);
+		expect(rejected.errorMessage).toMatch(/shorten/i);
+		expect(rejected.errorRequiresCompaction).toBeUndefined();
+		expect((await readRpcLog(setup.rpcLogPath)).map(entry => entry.method)).toEqual(["initialize", "session/new"]);
+		expect(setup.hosts[0]!.hasLiveProcess).toBe(false);
+
+		await writeOverride(setup.overridePath, { rejectMeta: false });
+		const ok = await setup.send("metadata", [input]);
+		expect(ok.stopReason).toBe("stop");
+		const pending: Message = {
+			role: "toolResult", toolCallId: "id", toolName: "read", isError: false, timestamp: 2,
+			content: [{ type: "text", text: "é".repeat(256) }],
+		};
+		const tooMuch = await setup.send("tools", [input, ok, pending, { role: "developer", content: "go", timestamp: 3 }]);
+		expect(tooMuch.errorMessage).toMatch(/shorten/i);
+		expect(tooMuch.errorRequiresCompaction).toBeUndefined();
+		expect((await readRpcLog(setup.rpcLogPath)).filter(entry => entry.method === "session/prompt")).toHaveLength(1);
+	});
+
+	test("rejects a current input that cannot fit even without history", async () => {
 		const setup = makeSetup(
 			"max-replay-bytes",
 			{
@@ -520,10 +634,13 @@ describe("ACP session recovery regressions", () => {
 		const bigUser: Message = { role: "user", content: "x".repeat(600), timestamp: 2 };
 		const t2 = await setup.send("s-budget", [u1, t1, bigUser]);
 		expect(t2.stopReason).toBe("error");
-		expect(t2.errorMessage ?? "").toMatch(/prompt is too long/i);
-		expect(t2.errorMessage ?? "").toMatch(/compact/i);
+		expect(t2.errorRequiresCompaction).toBeUndefined();
+		expect(t2.errorMessage).toMatch(/shorten/i);
+		expect(t2.errorMessage).not.toMatch(/prompt is too long|compact/i);
+		expect(setup.hosts[0]!.hasLiveProcess).toBe(false);
 
 		const log = await readRpcLog(setup.rpcLogPath);
+		expect(log.filter((entry) => entry.method === "session/new")).toHaveLength(1);
 		expect(log.filter((entry) => entry.method === "session/prompt")).toHaveLength(1);
 	});
 });

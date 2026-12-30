@@ -7,6 +7,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import type { AcpDiagnostics } from "../diagnostics";
 import { AcpSessionHost } from "../session/host";
+import { isSideRequest } from "../session/reconcile";
 import { StepWriter } from "../session/step-writer";
 import type { AcpServerConfig, AcpServerMetadata, HostBindings } from "../types";
 import { type AcpRuntimePool, workerKey } from "./runtime-pool";
@@ -123,19 +124,11 @@ async function runStreamStep(
 		}
 
 		const hasSessionId = typeof options?.sessionId === "string" && options.sessionId.length > 0;
-		const hasParentSessionId = typeof options?.parentSessionId === "string" && options.parentSessionId.length > 0;
-		const sharesParentState =
-			options?.parentProviderSessionState !== undefined &&
-			options.providerSessionState === options.parentProviderSessionState;
-		const sharesParentSessionId = hasParentSessionId && options?.sessionId === options?.parentSessionId;
-		const unverifiedParentState = hasParentSessionId && options?.parentProviderSessionState === undefined;
-		const isSideRequest = sharesParentState || sharesParentSessionId || unverifiedParentState;
-
 		const retainSession =
 			Boolean(options?.providerSessionState) &&
 			hasSessionId &&
 			options?.cacheRetention !== "none" &&
-			!isSideRequest;
+			!isSideRequest(options);
 
 		if (retainSession) {
 			const stateMap = options!.providerSessionState!;

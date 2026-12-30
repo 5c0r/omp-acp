@@ -237,7 +237,7 @@ export class StepWriter {
 		});
 	}
 
-	fail(error: unknown): void {
+	fail(error: unknown, recovery?: { requiresCompaction: boolean }): void {
 		if (this.#ended) return;
 		this.#endThinking();
 		this.#endText();
@@ -245,6 +245,7 @@ export class StepWriter {
 
 		this.output.stopReason = "error";
 		this.output.errorMessage = error instanceof Error ? error.message : String(error);
+		if (recovery?.requiresCompaction) this.output.errorRequiresCompaction = true;
 		const status: unknown = typeof error === "object" && error !== null ? Reflect.get(error, "status") : undefined;
 		if (typeof status === "number") this.output.errorStatus = status;
 		const errorId: unknown = typeof error === "object" && error !== null ? Reflect.get(error, "errorId") : undefined;

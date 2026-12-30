@@ -478,6 +478,7 @@ declare module "@oh-my-pi/pi-ai" {
 		stopReason: StopReason;
 		errorMessage?: string;
 		errorClassificationMessage?: string;
+		errorRequiresCompaction?: boolean;
 		errorStatus?: number;
 		errorId?: number;
 		timestamp: number;
@@ -529,6 +530,7 @@ declare module "@oh-my-pi/pi-ai" {
 		metadata?: Record<string, unknown>;
 		sessionId?: string;
 		parentSessionId?: string;
+		cursorRole?: "main" | "fork";
 		cwd?: string;
 		providerSessionState?: Map<string, ProviderSessionState>;
 		parentProviderSessionState?: Map<string, ProviderSessionState>;
