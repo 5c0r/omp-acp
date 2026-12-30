@@ -79,7 +79,7 @@ export class NdjsonRpcConnection {
 		return new Promise<T>((resolve, reject) => {
 			const onAbort = () => {
 				if (!this.#pending.delete(id)) return;
-				void this.notify("$/cancel_request", { id }).catch(() => undefined);
+				void this.notify("$/cancel_request", { requestId: id }).catch(() => undefined);
 				reject(new Error(`ACP RPC request aborted (${method})`));
 			};
 

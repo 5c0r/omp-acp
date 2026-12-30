@@ -46,9 +46,10 @@ export type TurnPlan =
 		messages: readonly Message[];
 	};
 
-// OMP summary forks can reuse the live session's id and map without passing a parent id.
-// A child with a distinct id and its own state, on the other hand, owns its history.
+// One-offs and summary forks can reuse the live session's id and map.
+// Otherwise, a child with a distinct id and its own state owns its history.
 export function isSideRequest(options?: SimpleStreamOptions): boolean {
+	if (options?.oneOff) return true;
 	if (options?.parentProviderSessionState && options.providerSessionState === options.parentProviderSessionState) {
 		return true;
 	}
