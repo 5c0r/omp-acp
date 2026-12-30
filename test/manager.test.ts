@@ -805,6 +805,34 @@ describe("/acp add", () => {
 });
 
 describe("AcpProviderManager lifecycle, /acp commands, and /login", () => {
+	test("status counts OMP's cached models per enabled provider without running discovery", async () => {
+		const eventLogPath = path.join(tmpRoot, "status-events.jsonl");
+		await writeAcpConfig({
+			demo: usageServerConfig({ eventLogPath }),
+			archived: { command: "unused", enabled: false },
+		});
+		const manager = createManager();
+		const fake = createFakePi();
+		const { ctx, notifications, getRefreshCalls } = createFakeContext(projectDir);
+		const cached = [makeModel("demo", "fast"), makeModel("demo", "pro")];
+		ctx.modelRegistry.getProviderModels = id => id === "demo" ? cached : [makeModel(id, "stale")];
+		await manager.initialize(fake.pi, projectDir);
+		try {
+			const command = fake.commands.get("acp")!.handler;
+			await command("status", ctx);
+			expect(notifications.at(-1)?.message).toMatch(/- demo: enabled, .*models=2,/);
+			expect(notifications.at(-1)?.message).toMatch(/- archived: disabled, .*models=0,/);
+
+			cached.pop();
+			await command("", ctx);
+			expect(notifications.at(-1)?.message).toMatch(/- demo: enabled, .*models=1,/);
+			expect(getRefreshCalls()).toBe(0);
+			expect(await readJsonLines(eventLogPath)).toEqual([]);
+		} finally {
+			await manager.closeAll();
+		}
+	});
+
 	test("seeds default acp.yml, routes streamSimple by model.provider, handles /acp status, doctor, reload, and shutdown", async () => {
 		const bindings: HostBindings = {
 			getAgentDir: () => agentDir,
@@ -862,7 +890,7 @@ servers:
 
 		// /acp status shows configured servers
 		await cmd("status", fakeCtx.ctx);
-		expect(fakeCtx.notifications.at(-1)?.message ?? "").toContain("- alpha:");
+		expect(fakeCtx.notifications.at(-1)?.message).toMatch(/- alpha: enabled, .*models=2,/);
 
 		// Shared api="acp" streamSimple dispatches cleanly to both alpha and beta by model.provider
 		const stateMap = new Map<string, ProviderSessionState>();

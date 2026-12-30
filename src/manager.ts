@@ -295,7 +295,7 @@ export class AcpProviderManager {
 		}
 
 		if (sub === "status") {
-			const text = this.formatStatus(ctx.cwd);
+			const text = this.formatStatus(ctx.cwd, ctx.modelRegistry);
 			const hasWarnings = this.#warnings.length > 0 ||
 				[...this.#metadata.values()].some((m) => Boolean(m.lastDiscoveryError));
 			ctx.ui.notify(text, hasWarnings ? "warning" : "info");
@@ -439,7 +439,7 @@ export class AcpProviderManager {
 		}
 	}
 
-	formatStatus(cwd = this.#cwd): string {
+	formatStatus(cwd = this.#cwd, registry?: ExtensionContext["modelRegistry"]): string {
 		const agentDir = this.#hostBindings.getAgentDir();
 		const lines: string[] = [
 			"ACP Providers (omp-acp)",
@@ -456,7 +456,10 @@ export class AcpProviderManager {
 				const enabled = config.enabled !== false;
 				const binary = resolveCommandBinary(config.command);
 				const transport = resolveEffectiveTransportMode(config);
-				const models = this.#models.get(id) ?? [];
+				// OMP can restore a provider's catalog without calling fetchDynamicModels.
+				const modelCount = enabled
+					? registry?.getProviderModels(id).length || this.#models.get(id)?.length || 0
+					: 0;
 				const meta = this.#metadata.get(id);
 				const pool = this.#pools.get(id);
 				const idleSessions = pool?.idleCount ?? 0;
@@ -468,7 +471,7 @@ export class AcpProviderManager {
 					...(config.name && config.name !== id ? [config.name] : []),
 					`transport=${transport}`,
 					`bin=${binary ?? `MISSING (${config.command})`}`,
-					`models=${models.length}`,
+					`models=${modelCount}`,
 					`active=${activeSessions}`,
 					`idle=${idleSessions}`,
 				];
