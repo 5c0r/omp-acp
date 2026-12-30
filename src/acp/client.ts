@@ -1,4 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
+import { RequestError, RpcConnection } from "@oh-my-pi/pi-utils/acp";
 import { isPlainRecord } from "../config/schema";
 import {
 	AcpRpcError,
@@ -15,7 +16,7 @@ import {
 	type RequestPermissionResponse,
 	type SessionNotification,
 } from "./protocol";
-import { NdjsonRpcConnection } from "./rpc";
+import { ChildProcessAcpTransport } from "./stream";
 
 const SECRET_PATTERN = /(Bearer\s+\S+|sk-[A-Za-z0-9_-]{10,}|AIza[0-9A-Za-z_-]{20,})/g;
 const BRIDGED_TOOL_NAME_PATTERN = /^(?:mcp__omp__|mcp_omp_|mcp_ide-tools_|omp__)([A-Za-z0-9_.-]+)$/;
@@ -490,7 +491,7 @@ export interface AcpClientSpawnOptions {
 
 export class AcpSubprocessClient {
 	readonly #child: ChildProcess;
-	readonly #rpc: NdjsonRpcConnection;
+	readonly #rpc: RpcConnection;
 	readonly #stderr = new StderrRingBuffer();
 	readonly #toolTracker = new ToolCallTracker();
 	readonly #diagnostics: string[] = [];
@@ -549,16 +550,22 @@ export class AcpSubprocessClient {
 			throw new Error(`Failed to attach stdio pipes for ACP subprocess "${options.command}"`);
 		}
 
-		this.#rpc = new NdjsonRpcConnection({
+		const transport = new ChildProcessAcpTransport({
 			input: child.stdout,
 			output: child.stdin,
-			onRequest: (method, params) => this.#handleInboundRequest(method, params),
-			onNotification: (method, params) => this.#handleNotification(method, params),
 			onDiagnostic: line => {
 				if (this.#diagnostics.length >= MAX_DIAGNOSTICS) this.#diagnostics.shift();
 				this.#diagnostics.push(line);
 			},
 		});
+		this.#rpc = new RpcConnection(
+			transport.stream,
+			(method, params, notification, signal) =>
+				notification ? this.#handleNotification(method, params) : this.#handleInboundRequest(method, params, signal),
+			{ honorsInboundCancellation: true },
+		);
+		// RpcConnection.close() rejects requests but doesn't stop its stream reader.
+		this.#rpc.signal.addEventListener("abort", () => transport.close(), { once: true });
 	}
 
 	get pid(): number | undefined {
@@ -566,7 +573,7 @@ export class AcpSubprocessClient {
 	}
 
 	get isClosed(): boolean {
-		return this.#closed || this.#exited || this.#rpc.isClosed;
+		return this.#closed || this.#exited || this.#rpc.signal.aborted;
 	}
 
 	get exited(): Promise<{ code: number | null; signal: string | null }> {
@@ -743,7 +750,7 @@ export class AcpSubprocessClient {
 	}
 
 	async cancel(params: { sessionId: string }): Promise<void> {
-		if (this.#rpc.isClosed) return;
+		if (this.#rpc.signal.aborted) return;
 		await this.#rpc.notify("session/cancel", params);
 	}
 
@@ -756,7 +763,7 @@ export class AcpSubprocessClient {
 
 		const sessionToCancel = activeSessionId ?? this.#toolTracker.activePrompt?.sessionId;
 		this.#toolTracker.clear();
-		if (sessionToCancel && !this.#exited && !this.#rpc.isClosed) {
+		if (sessionToCancel && !this.#exited && !this.#rpc.signal.aborted) {
 			await waitWithTimeout(
 				this.cancel({ sessionId: sessionToCancel }).catch(() => undefined),
 				200,
@@ -791,9 +798,23 @@ export class AcpSubprocessClient {
 		if (this.#spawnError) {
 			throw this.#withStderr(this.#spawnError);
 		}
+		if (this.#closed || this.#rpc.signal.aborted) {
+			throw this.#withStderr(new Error(`ACP RPC connection is closed (method: ${method})`));
+		}
+		if (signal?.aborted) throw new Error(`ACP RPC request aborted before send (${method})`);
 		try {
-			return await this.#rpc.request<T>(method, params, signal);
+			if (!signal) return await this.#rpc.request<T>(method, params);
+			const { promise, cancel } = this.#rpc.requestCancellable<T>(method, params);
+			signal.addEventListener("abort", cancel, { once: true });
+			try {
+				return await promise;
+			} finally {
+				signal.removeEventListener("abort", cancel);
+			}
 		} catch (error) {
+			if (signal?.aborted && error instanceof RequestError && error.code === -32800) {
+				throw new Error(`ACP RPC request aborted (${method})`);
+			}
 			// Give stderr and async spawn errors a brief drain when the child dies during a request.
 			if (!this.#exited && !signal?.aborted) {
 				await waitWithTimeout(this.#exitedPromise, 50);
@@ -806,14 +827,17 @@ export class AcpSubprocessClient {
 	}
 
 	#enrichError(error: unknown): Error {
-		if (error instanceof AcpRpcError) {
+		if (error instanceof RequestError) {
 			if (error.code === -32000 || error.code === -32603) {
 				const tail = this.#stderr.formatTail();
 				if (tail.length > 0 && !error.message.includes("\nstderr:\n")) {
 					return new AcpRpcError(error.code, `${error.message}\nstderr:\n${tail}`, error.data);
 				}
 			}
-			return error;
+			return new AcpRpcError(error.code, error.message, error.data);
+		}
+		if (this.#rpc.signal.aborted && error instanceof Error && error.message === "Connection closed") {
+			return this.#withStderr(new Error("ACP RPC stdout reached EOF"));
 		}
 		const err = error instanceof Error ? error : new Error(String(error));
 		return this.#withStderr(err);
@@ -831,15 +855,15 @@ export class AcpSubprocessClient {
 		return wrapped;
 	}
 
-	async #handleInboundRequest(method: string, params: unknown): Promise<unknown> {
+	async #handleInboundRequest(method: string, params: unknown, signal?: AbortSignal): Promise<unknown> {
 		if (method === "session/request_permission") {
-			if (!isPlainRecord(params)) {
+			if (signal?.aborted || !isPlainRecord(params)) {
 				return { outcome: { outcome: "cancelled" } } satisfies RequestPermissionResponse;
 			}
 			const req = params as unknown as RequestPermissionRequest;
 			return evaluatePermissionRequest(req, this.#allowedToolNames, this.#toolTracker, this.#toolTracker.activePrompt);
 		}
-		throw new AcpRpcError(-32601, `Unsupported client RPC method: ${method}`);
+		throw RequestError.methodNotFound(method);
 	}
 
 	#handleNotification(method: string, params: unknown): void {
