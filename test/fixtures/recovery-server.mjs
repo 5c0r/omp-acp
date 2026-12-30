@@ -83,6 +83,10 @@ process.stdin.on("data", chunk => {
 				},
 			});
 		} else if (msg.method === "session/new") {
+			if (current.rejectMeta && params._meta) {
+				send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "Unsupported metadata" } });
+				continue;
+			}
 			if (current.sessionNewError) {
 				send({ jsonrpc: "2.0", id: msg.id, error: current.sessionNewError });
 				continue;

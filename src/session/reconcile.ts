@@ -3,6 +3,7 @@ import type {
 	Context,
 	DeveloperMessage,
 	Message,
+	SimpleStreamOptions,
 	Tool,
 	ToolResultMessage,
 	UserContentBlock,
@@ -44,6 +45,19 @@ export type TurnPlan =
 		kind: "fresh_replay";
 		messages: readonly Message[];
 	};
+
+// OMP summary forks can reuse the live session's id and map without passing a parent id.
+// A child with a distinct id and its own state, on the other hand, owns its history.
+export function isSideRequest(options?: SimpleStreamOptions): boolean {
+	if (options?.parentProviderSessionState && options.providerSessionState === options.parentProviderSessionState) {
+		return true;
+	}
+	if (options?.parentSessionId) {
+		return !options.sessionId || options.sessionId === options.parentSessionId ||
+			!options.parentProviderSessionState || !options.providerSessionState;
+	}
+	return options?.cursorRole === "fork";
+}
 
 export function normalizeSystemPrompt(systemPrompt: Context["systemPrompt"]): string {
 	if (typeof systemPrompt === "string") return systemPrompt.trim();
@@ -304,20 +318,44 @@ export function planTurn(
 	return { kind: "fresh_replay", messages };
 }
 
-export function assertReplayBudget(blocks: readonly ContentBlock[], maxReplayBytes?: number): void {
+export class ReplayBudgetError extends Error {
+	readonly canCompact: boolean;
+	readonly size: string;
+
+	constructor(totalBytes: number, fixedBytes: number, maxReplayBytes: number) {
+		const size = `${totalBytes} UTF-8 bytes; maxReplayBytes=${maxReplayBytes}`;
+		const canCompact = fixedBytes <= maxReplayBytes;
+		super(
+			canCompact
+				? `ACP replay prompt is too long (${size}). Run /compact or start a new session.`
+				: `ACP replay blocked (${size}). Even without history, ${fixedBytes} bytes are required. ` +
+				"Shorten the current input, pending tool output, or inline instructions.",
+		);
+		this.canCompact = canCompact;
+		this.size = size;
+	}
+}
+
+export function assertReplayBudget(
+	blocks: readonly ContentBlock[],
+	maxReplayBytes?: number,
+	historyStart = 0,
+	historyEnd = blocks.length,
+): void {
 	if (maxReplayBytes === undefined) {
 		return;
 	}
 	let totalBytes = 0;
-	for (const block of blocks) {
+	let fixedBytes = 0;
+	for (const [index, block] of blocks.entries()) {
 		if (block.type === "text") {
-			totalBytes += Buffer.byteLength(block.text, "utf8");
+			const bytes = Buffer.byteLength(block.text, "utf8");
+			totalBytes += bytes;
+			if (index < historyStart || index >= historyEnd) fixedBytes += bytes;
 		}
 	}
 	if (totalBytes > maxReplayBytes) {
-		throw new Error(
-			`ACP replay prompt is too long (${totalBytes} UTF-8 bytes exceeds maxReplayBytes limit of ${maxReplayBytes}); compact the session or start a new session to continue.`,
-		);
+		throw new ReplayBudgetError(totalBytes, fixedBytes, maxReplayBytes);
 	}
 }
 
@@ -416,6 +454,7 @@ function appendReplayContent(
 export function buildReplayBlocks(
 	messages: readonly Message[],
 	systemInstructionsToPrepend?: string,
+	maxReplayBytes?: number,
 ): ContentBlock[] {
 	const blocks: ContentBlock[] = [];
 	if (systemInstructionsToPrepend && systemInstructionsToPrepend.trim().length > 0) {
@@ -440,6 +479,9 @@ export function buildReplayBlocks(
 	let historyEnd = splitIndex;
 	while (historyEnd > 0 && messages[historyEnd - 1]!.role === "toolResult") historyEnd--;
 
+	// Only the rendered history is reclaimable. Count actual blocks, including
+	// separators around images, without interpreting tags in user-supplied text.
+	const historyStartBlock = blocks.length;
 	if (historyEnd > 0) {
 		const text = ["<conversation_history>"];
 		for (let i = 0; i < historyEnd; i++) {
@@ -458,6 +500,7 @@ export function buildReplayBlocks(
 		text.push("</conversation_history>");
 		flushReplayText(blocks, text);
 	}
+	const historyEndBlock = blocks.length;
 
 	if (historyEnd < splitIndex) {
 		blocks.push(...buildLateToolResultBlocks(messages.slice(historyEnd, splitIndex) as ToolResultMessage[], []));
@@ -476,6 +519,7 @@ export function buildReplayBlocks(
 		blocks.push({ type: "text", text: "Continue from the conversation state above." });
 	}
 
+	assertReplayBudget(blocks, maxReplayBytes, historyStartBlock, historyEndBlock);
 	return blocks;
 }
 
