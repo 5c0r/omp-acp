@@ -9,6 +9,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { AcpSubprocessClient, evaluatePermissionRequest, redactSecrets, ToolCallTracker } from "../src/acp/client";
 import { AcpRpcError, type PermissionToolCall, type SessionUpdateChunk } from "../src/acp/protocol";
+import { ChildProcessAcpTransport } from "../src/acp/stream";
 import { AcpSessionHost } from "../src/session/host";
 import { StepWriter } from "../src/session/step-writer";
 import { defaultCalculateCost } from "../src/types";
@@ -1690,6 +1691,123 @@ describe("AcpSubprocessClient NDJSON framing, stderr capture, and teardown", () 
 			}
 		} finally {
 			await client.close();
+		}
+	});
+
+	test("removes drain and close listeners after repeated backpressure cycles without leaking", async () => {
+		type AnyListener = ((...args: never[]) => void) | (() => void) | ((err: Error) => void);
+		const createMockStreams = (writeMode: () => "backpressure" | "sync-error") => {
+			const listeners = new Map<string, Set<AnyListener>>();
+			const onceFlags = new WeakSet<AnyListener>();
+			let writeWaiter = Promise.withResolvers<void>();
+			const add = (event: string, fn: AnyListener, once: boolean) => {
+				let set = listeners.get(event);
+				if (!set) {
+					set = new Set();
+					listeners.set(event, set);
+				}
+				if (once) onceFlags.add(fn);
+				set.add(fn);
+			};
+			const remove = (event: string, fn: AnyListener) => {
+				listeners.get(event)?.delete(fn);
+			};
+			const emit = (event: string) => {
+				const set = listeners.get(event);
+				if (!set) return;
+				for (const fn of [...set]) {
+					if (onceFlags.has(fn)) set.delete(fn);
+					(fn as () => void)();
+				}
+			};
+			const listenerCount = (event: string) => listeners.get(event)?.size ?? 0;
+			const waitWrite = async () => {
+				await writeWaiter.promise;
+				writeWaiter = Promise.withResolvers<void>();
+			};
+
+			const input: ReadableStreamLike = {
+				on() {
+					return this;
+				},
+				once() {
+					return this;
+				},
+			};
+			const output: WritableStreamLike = {
+				write(_chunk, cb) {
+					writeWaiter.resolve();
+					if (writeMode() === "sync-error") {
+						cb?.(new Error("sync write failure"));
+						return false;
+					}
+					return false;
+				},
+				end() {
+					return this;
+				},
+				on(event: string, fn: AnyListener) {
+					add(event, fn, false);
+					return this;
+				},
+				once(event: string, fn: AnyListener) {
+					add(event, fn, true);
+					return this;
+				},
+				removeListener(event: string, fn: AnyListener) {
+					remove(event, fn);
+					return this;
+				},
+			};
+			return { input, output, emit, listenerCount, waitWrite };
+		};
+
+		// 1. Repeated write() => false + drain cycles return both drain and close listener counts to 0.
+		const drainMock = createMockStreams(() => "backpressure");
+		const drainTransport = new ChildProcessAcpTransport({ input: drainMock.input, output: drainMock.output });
+		const drainWriter = drainTransport.stream.writable.getWriter();
+		try {
+			expect(drainMock.listenerCount("drain")).toBe(0);
+			expect(drainMock.listenerCount("close")).toBe(0);
+
+			for (let i = 0; i < 20; i++) {
+				const pendingWrite = drainWriter.write({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: `s-${i}` } });
+				await drainMock.waitWrite();
+				expect(drainMock.listenerCount("drain")).toBe(1);
+				expect(drainMock.listenerCount("close")).toBe(1);
+				drainMock.emit("drain");
+				await pendingWrite;
+				expect(drainMock.listenerCount("drain")).toBe(0);
+				expect(drainMock.listenerCount("close")).toBe(0);
+			}
+
+			// Close while draining removes the unused drain listener too.
+			const interruptedWrite = drainWriter.write({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s-close" } });
+			await drainMock.waitWrite();
+			expect(drainMock.listenerCount("drain")).toBe(1);
+			expect(drainMock.listenerCount("close")).toBe(1);
+			drainMock.emit("close");
+			await expect(interruptedWrite).rejects.toThrow(/closed while draining/);
+			expect(drainMock.listenerCount("drain")).toBe(0);
+			expect(drainMock.listenerCount("close")).toBe(0);
+		} finally {
+			drainWriter.releaseLock();
+			drainTransport.close();
+		}
+
+		// 2. Synchronous error callback while returning false never leaves drain/close listeners behind.
+		const errMock = createMockStreams(() => "sync-error");
+		const errTransport = new ChildProcessAcpTransport({ input: errMock.input, output: errMock.output });
+		const errWriter = errTransport.stream.writable.getWriter();
+		try {
+			await expect(
+				errWriter.write({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s-err" } }),
+			).rejects.toThrow(/sync write failure/);
+			expect(errMock.listenerCount("drain")).toBe(0);
+			expect(errMock.listenerCount("close")).toBe(0);
+		} finally {
+			errWriter.releaseLock();
+			errTransport.close();
 		}
 	});
 });

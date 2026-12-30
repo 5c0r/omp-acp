@@ -58,6 +58,8 @@ declare interface WritableStreamLike {
 	on(event: "drain" | "close" | "finish", listener: () => void): this;
 	on(event: "error", listener: (err: Error) => void): this;
 	once(event: "drain" | "close" | "finish", listener: () => void): this;
+	removeListener?(event: "drain" | "close" | "finish", listener: () => void): this;
+	removeListener?(event: "error", listener: (err: Error) => void): this;
 	destroy?(error?: Error): void;
 }
 

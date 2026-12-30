@@ -188,9 +188,16 @@ export class ChildProcessAcpTransport {
 		}
 		const { promise, resolve, reject } = Promise.withResolvers<void>();
 		let settled = false;
+		let attachedDrainListeners = false;
+		const onDrain = () => finish();
+		const onClose = () => finish(new Error("ACP RPC output stream closed while draining"));
 		const finish = (err?: Error | null) => {
 			if (settled) return;
 			settled = true;
+			if (attachedDrainListeners) {
+				this.#output.removeListener?.("drain", onDrain);
+				this.#output.removeListener?.("close", onClose);
+			}
 			if (err) reject(err);
 			else resolve();
 		};
@@ -200,9 +207,10 @@ export class ChildProcessAcpTransport {
 			});
 			if (ok) {
 				finish();
-			} else {
-				this.#output.once("drain", () => finish());
-				this.#output.once("close", () => finish(new Error("ACP RPC output stream closed while draining")));
+			} else if (!settled) {
+				attachedDrainListeners = true;
+				this.#output.once("drain", onDrain);
+				this.#output.once("close", onClose);
 			}
 		} catch (error) {
 			finish(error instanceof Error ? error : new Error(String(error)));
