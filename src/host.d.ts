@@ -531,6 +531,7 @@ declare module "@oh-my-pi/pi-ai" {
 		sessionId?: string;
 		parentSessionId?: string;
 		cursorRole?: "main" | "fork";
+		oneOff?: boolean;
 		cwd?: string;
 		providerSessionState?: Map<string, ProviderSessionState>;
 		parentProviderSessionState?: Map<string, ProviderSessionState>;

@@ -992,6 +992,7 @@ describe("AcpSubprocessClient NDJSON framing, stderr capture, and teardown", () 
 			let nextPermId = 500;
 			let resumeCount = 0;
 			let forkCount = 0;
+			const hangingIds = [];
 			const cancelledIds = [];
 			const seenResumeParams = [];
 			const seenForkParams = [];
@@ -1015,7 +1016,7 @@ describe("AcpSubprocessClient NDJSON framing, stderr capture, and teardown", () 
 					if (!line) continue;
 					const msg = JSON.parse(line);
 					if (msg.method === "$/cancel_request") {
-						cancelledIds.push(msg.params?.id);
+						cancelledIds.push(msg.params?.requestId);
 					} else if (msg.method === "initialize") {
 						send({
 							jsonrpc: "2.0",
@@ -1101,7 +1102,7 @@ describe("AcpSubprocessClient NDJSON framing, stderr capture, and teardown", () 
 						} else if (sid === "err-uncertain") {
 							send({ jsonrpc: "2.0", id: msg.id, error: { code: "ERR_MAYBE", message: "Uncertain" } });
 						} else if (sid === "hang") {
-							// Intentionally leave pending until $/cancel_request.
+							hangingIds.push(msg.id);
 						} else if (sid === "unsupported") {
 							send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } });
 						}
@@ -1161,7 +1162,7 @@ describe("AcpSubprocessClient NDJSON framing, stderr capture, and teardown", () 
 						} else if (sid === "err-internal") {
 							send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "Internal error" } });
 						} else if (sid === "hang") {
-							// Intentionally leave pending until $/cancel_request.
+							hangingIds.push(msg.id);
 						} else if (sid === "unsupported") {
 							send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } });
 						}
@@ -1172,7 +1173,8 @@ describe("AcpSubprocessClient NDJSON framing, stderr capture, and teardown", () 
 							result: {
 								resumeCount,
 								forkCount,
-								cancelledCount: cancelledIds.length,
+								hangingIds,
+								cancelledIds,
 								permDuringResume,
 								permOtherDuringFork,
 								permActiveDuringFork,
@@ -1370,7 +1372,8 @@ describe("AcpSubprocessClient NDJSON framing, stderr capture, and teardown", () 
 			>;
 			expect(afterAbortStats.resumeCount).toBe(6);
 			expect(afterAbortStats.forkCount).toBe(4);
-			expect(afterAbortStats.cancelledCount).toBe(2);
+			expect(afterAbortStats.cancelledIds).toHaveLength(2);
+			expect(afterAbortStats.cancelledIds).toEqual(afterAbortStats.hangingIds);
 			expect(client.supportsSessionResume).toBe(true);
 			expect(client.supportsSessionFork).toBe(true);
 

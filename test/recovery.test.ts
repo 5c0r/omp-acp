@@ -579,6 +579,25 @@ describe("ACP session recovery regressions", () => {
 		expect(log.filter(entry => entry.method === "session/prompt").map(promptText)).toEqual([big.content, "DELTA"]);
 	});
 
+	test("concurrent one-offs sharing a live id and state leave the next turn on the original session", async () => {
+		const setup = makeSetup("one-off", {});
+		const first: Message = { role: "user", content: "PARENT", timestamp: 1 };
+		const reply = await setup.send("parent", [first]);
+		const results = await Promise.all(["TITLE", "SUMMARY"].map(content =>
+			setup.send("parent", [{ role: "user", content, timestamp: 2 }], [], { oneOff: true })
+		));
+		for (const result of results) expect(result.stopReason).toBe("stop");
+
+		const next: Message = { role: "user", content: "NEXT", timestamp: 3 };
+		const followUp = await setup.send("parent", [first, reply, next]);
+		expect(followUp.stopReason).toBe("stop");
+		const prompts = (await readRpcLog(setup.rpcLogPath)).filter(entry => entry.method === "session/prompt");
+		expect(prompts).toHaveLength(4);
+		expect(new Set(prompts.slice(0, 3).map(entry => entry.pid)).size).toBe(3);
+		expect(prompts[3]!.pid).toBe(prompts[0]!.pid);
+		expect(promptText(prompts[3])).toBe("NEXT");
+	});
+
 	test("a child can request compaction; a forked summary can resize without disturbing its parent", async () => {
 		const setup = makeSetup("cold-fork", {}, { maxReplayBytes: 512 });
 		const first: Message = { role: "user", content: "PARENT", timestamp: 1 };
@@ -593,6 +612,14 @@ describe("ACP session recovery regressions", () => {
 			providerSessionState: new Map(),
 		});
 		expect(child.errorRequiresCompaction).toBe(true);
+		const oneOff = await setup.send("child", [big, reply, next], [], {
+			oneOff: true,
+			parentSessionId: "parent",
+			parentProviderSessionState: setup.stateMap,
+			providerSessionState: new Map(),
+		});
+		expect(oneOff.errorMessage).toMatch(/side prompt is too long/);
+		expect(oneOff.errorRequiresCompaction).toBeUndefined();
 		const side = await setup.send("probe", [big, reply, next], [], {
 			parentSessionId: "parent",
 			parentProviderSessionState: setup.stateMap,
